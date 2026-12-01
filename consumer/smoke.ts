@@ -20,8 +20,31 @@ import {
 import { derivePersona, type Persona } from '@buckitup/pq-client/personas';
 import { createOffer, encodeInvite, parseInvite } from '@buckitup/pq-client/deviceLink';
 import { uploadFileChunks } from '@buckitup/pq-client/fileUpload';
+import { accountNotes } from '@buckitup/pq-client/notes';
+import {
+	ABSENT_NOTES_SLOT,
+	createNotesList,
+	newNoteCreation,
+	parseNotesSlot,
+	planCreateNote,
+	type NotesList,
+	type NotesSlotState,
+} from '@buckitup/pq-client/notesList';
+import {
+	buildNoteMessageRow,
+	checkNoteWrite,
+	noteDialogContext,
+	notesAuthorCard,
+	openNoteMessage,
+	openNotesAuthor,
+	planNoteDeletion,
+	type NoteDeletionPlan,
+} from '@buckitup/pq-client/noteDialog';
 
-const MODULES = ['identity', 'vault', 'rows', 'transport', 'dialogs', 'origins', 'vouch', 'storage', 'contactAccess', 'personas', 'deviceLink', 'fileUpload'];
+const MODULES = [
+	'identity', 'vault', 'rows', 'transport', 'dialogs', 'origins', 'vouch', 'storage', 'contactAccess', 'personas', 'deviceLink', 'fileUpload',
+	'derivedIdentity', 'notes', 'notesList', 'noteDialog',
+];
 
 const typesOnly = (transport: Transport, me: IdentityHandle) => {
 	const signed: SignedRow<OriginRow> = signRow('origins', {} as OriginRow, new Uint8Array());
@@ -32,7 +55,8 @@ const typesOnly = (transport: Transport, me: IdentityHandle) => {
 	const vouched: Promise<VouchWrite> = issueVouch({ transport, issuer: me }, storageScope('Server_x', 'write'), me.userHash);
 	const vault: Promise<{ vault: PrfVault }> = createPrfVault({ name: 'x', credentials: navigator.credentials, rpId: 'example.invalid' });
 	const handle: Promise<IdentityHandle> = vault.then(({ vault: v }) => openVaultIdentity(v));
-	return [signB64, sessions, subscribeShape(transport, { table: 'user_cards', sessions }), created, vouched, handle];
+	const notesList: NotesList = createNotesList(storage);
+	return [signB64, sessions, subscribeShape(transport, { table: 'user_cards', sessions }), created, vouched, handle, notesList];
 };
 
 const main = async () => {
@@ -95,7 +119,30 @@ const main = async () => {
 	assert.equal(verifyUserCard(openIdentity(persona).userCard({ name: 'Work', ownerTimestamp: 6 })).status, 'verified');
 	const offer = createOffer();
 	assert.deepEqual(parseInvite(encodeInvite({ ...offer, origin: 'https://example.org' })), { room: offer.room, fingerprint: offer.fingerprint, origin: 'https://example.org' });
+	await notesSmoke(ann);
 	console.log('functional smoke: ok');
+};
+
+const notesSmoke = async (owner: IdentityHandle) => {
+	const keys = owner.exportKeys();
+	const notes = accountNotes({ signSkey: keys.signSkey, cryptSkey: keys.cryptSkey });
+	const request = newNoteCreation('Groceries', { createdAt: 7 });
+	const absent: NotesSlotState = ABSENT_NOTES_SLOT;
+	const created = planCreateNote(absent, request);
+	assert.equal(created.kind, 'patch');
+	assert.equal(parseNotesSlot(absent).kind, 'listed');
+
+	const note = noteDialogContext(notes, request.id);
+	const author = openNotesAuthor(notes);
+	const message = author.signRow('dialog_messages', await buildNoteMessageRow(note, { parts: [{ kind: 'text', text: 'milk' }], refs: {}, ownerTimestamp: 8 }));
+	assert.deepEqual(checkNoteWrite(note, 'dialog_messages', message), { ok: true, signer: note.authorHash });
+	const opened = await openNoteMessage(note, message, notesAuthorCard(notes, 1));
+	assert.deepEqual(opened.status === 'ok' ? opened.parts : null, [{ kind: 'text', text: 'milk' }]);
+	const plan: NoteDeletionPlan = planNoteDeletion(note, { messages: { status: 'incomplete' }, dialogKey: { status: 'absent' }, listEntry: { status: 'listed' } });
+	assert.deepEqual(plan, { phase: 'blocked', missing: ['messages'] });
+	author.close();
+	notes.wipe();
+	console.log('notes: ok');
 };
 
 const contactAccessSmoke = async (owner: IdentityHandle, peer: IdentityHandle) => {

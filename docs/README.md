@@ -6,6 +6,7 @@
 | [Row encoding](row-encoding.md) | Binary normalization and schema ownership |
 | [File upload](file-upload.md) | Chunk upload: SDK and application boundary, device answers, 409 and resume |
 | [Storage slots](storage-slots.md) | Slot addressing, encryption and write limits |
+| [Notes to self](notes.md) | Notes list and note dialogs: SDK and application boundary, adapter responsibilities, integration limits |
 | [Device link](device-link.md) | Transfer protocol and threat model |
 | [Contact access](contact-access.md) | A contact's device-storage access: rules, request lifecycle and application adapters |
 | [Optical handshake](handshake.md) | PQ2 contract, completed implementation task, test ownership and remaining consumer acceptance |
