@@ -6,6 +6,44 @@ dist-tag.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-01
+
+### Added
+
+- `notesList`: the account's list of notes to self in the `notes` User Storage
+  slot, `{ notes: { [note_id]: { name, created_at } } }`. Name and timestamp
+  validation (`normalizeNoteName`, `isNoteTimestamp`, `newNoteCreation` with an
+  id generated once per request); `parseNotesSlot`, `notesListFromRead` and
+  `notesSlotStateOf` tell an absent slot from a malformed one, a stored JSON
+  `null` included; pure keyed change plans `planCreateNote`, `planRenameNote`,
+  `planRemoveNote`, `applyNotesPatch` and `isNoteCreationApplied`;
+  `createNotesList` applies them through `UserStorage`, planning again on every
+  write attempt.
+- `noteDialog`: a note's dialog between the notes identity and the note peer.
+  `noteDialogContext`, `recoveredNoteDialogContext`, `openNotesAuthor`,
+  `notesAuthorCard`; row builders for the dialog key, messages, edits,
+  retractions and the dialog key's deletion, and `openNoteMessage`;
+  `checkNoteWrite` for the signer and the rows a note allows; `planNoteDeletion`
+  over verified, complete state; `noteDialogDirectory` for named and recovered
+  dialogs. Built on the existing notes and dialog derivations: no new
+  cryptography or wire format.
+- `storage`: an update's change function receives `{ found }` as a second
+  argument, telling a stored JSON `null` from an absent row
+  (`StorageChange`). Existing one-argument change functions are unaffected.
+- [Notes to self](docs/notes.md): the SDK and application boundary, adapter
+  responsibilities and integration limits.
+
+### Tests
+
+- Notes list: validation, absent and malformed slots, repeated and concurrent
+  operations through the fake server, rename racing a removal, re-planning
+  against the latest state.
+- Note dialogs: deterministic contexts, rows built and opened across devices,
+  write rules for named and recovered dialogs, deletion phases and their
+  preconditions, the directory's verification of `dialog_keys` rows.
+- The packed-consumer check imports and exercises `derivedIdentity`, `notes`,
+  `notesList` and `noteDialog`.
+
 ## [1.3.1] - 2026-11-27
 
 ### Fixed
