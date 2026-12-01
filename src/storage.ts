@@ -88,6 +88,12 @@ export type StorageWrite<T> =
 	| { kind: 'unknown'; error: unknown }
 	| Exclude<StorageRead<T>, { kind: 'found' } | { kind: 'absent' }>;
 
+/**
+ * The next value from the current one; null writes a tombstone. `current` is
+ * null both for an absent row and for a stored JSON null: `found` tells them apart.
+ */
+export type StorageChange<T> = (current: T | null, base: { found: boolean }) => T | null;
+
 export interface UserStorageOptions {
 	transport: Pick<Transport, 'readShapeOnce' | 'ingest'>;
 	owner: IdentityHandle;
@@ -164,13 +170,13 @@ export function createUserStorage(options: UserStorageOptions) {
 
 	const updateJson = async <T extends JsonRecord>(
 		uuid: string,
-		change: (current: T | null) => T | null,
+		change: StorageChange<T>,
 	): Promise<StorageWrite<T>> => {
 		for (let attempt = 1; ; attempt++) {
 			const read = await readJson<T>(uuid);
 			if (read.kind !== 'found' && read.kind !== 'absent') return read;
 			const base = read.row ?? null;
-			const next = change(read.kind === 'found' ? read.value : null);
+			const next = change(read.kind === 'found' ? read.value : null, { found: read.kind === 'found' });
 			const written = await writeJson(uuid, next, base);
 			if (written.kind === 'written') return { kind: 'written', value: next as T, row: written.row, txid: written.txid };
 			if (written.kind === 'unknown') return written;
@@ -209,7 +215,7 @@ export function createUserStorage(options: UserStorageOptions) {
 		return uuid ? readJson<T>(uuid) : { kind: 'absent', row: null };
 	};
 
-	const updateSlot = async <T extends JsonRecord>(name: string, change: (current: T | null) => T | null): Promise<StorageWrite<T>> => {
+	const updateSlot = async <T extends JsonRecord>(name: string, change: StorageChange<T>): Promise<StorageWrite<T>> => {
 		let result: StorageWrite<T> | null = null;
 		try {
 			await resolver.ensureSlotUuid(name, {

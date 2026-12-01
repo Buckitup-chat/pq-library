@@ -230,6 +230,73 @@ that preserves signed fields and lets the client re-read and re-apply its
 change. Preserving the signed parent alone does not prevent lost updates.
 The same backend limitation affects revisions of `dialog_messages`.
 
+### Notes list
+
+```ts
+import { createNotesList, newNoteCreation, planRenameNote, NOTES_SLOT } from '@buckitup/pq-client/notesList';
+
+const notes = createNotesList(storage);
+const request = newNoteCreation('Groceries'); // keep with the pending write; retry with the same request
+await notes.create(request);
+await notes.rename(request.id, 'Shopping');
+const list = await notes.read();
+// list.kind: 'listed' | 'malformed' | 'unavailable' | 'unverified' | 'undecryptable'
+```
+
+The account's `notes` slot holds `{ notes: { [note_id]: { name, created_at } } }`.
+Messages stay in the note's dialog, so removing an entry is not a complete
+note deletion. Plans read a `NotesSlotState` (`absent` or `found`); only
+`absent` is an empty list, and nothing is written over a slot that is
+unavailable, unverified, undecryptable or malformed (a stored JSON `null`
+included). Each change is a patch of one entry (`NOTES_MERGE`, or
+`$keyed: ['notes']` in an application pipeline). An application writing
+through its own durable storage stores the operation and plans it again
+(`planCreateNote`, `planRenameNote`, `planRemoveNote`) against the latest
+verified state on every dispatch; it never replays a computed patch. See
+[notes to self](docs/notes.md) for validation, retry and settlement rules,
+adapter responsibilities and limitations.
+
+### Note dialogs
+
+```ts
+import { accountNotes } from '@buckitup/pq-client/notes';
+import {
+	buildNoteMessageRow, checkNoteWrite, noteDialogContext, noteDialogDirectory,
+	openNoteMessage, openNotesAuthor, planNoteDeletion,
+} from '@buckitup/pq-client/noteDialog';
+
+const notes = accountNotes(account);            // one per session; notes.wipe() on close
+const note = noteDialogContext(notes, noteId);  // authorHash, peerHash, dialogHash
+const author = openNotesAuthor(notes);          // signs and proves note rows; close() it
+const row = author.signRow('dialog_messages', await buildNoteMessageRow(note, { parts, refs, ownerTimestamp }));
+checkNoteWrite(note, 'dialog_messages', row);   // { ok: true, signer: note.authorHash }
+const opened = await openNoteMessage(note, row, authorCard);
+```
+
+A note is an ordinary dialog: the notes identity writes, and the note peer
+only has a card. The context binds the existing derivations to one note —
+`dialogHash` of the two identities and the `sender_msg_key` of the notes
+identity for the peer — and the row builders (`buildNoteDialogKeyRow`,
+`buildNoteMessageRow`, `buildNoteEditRow`, `buildNoteRetractionRow`,
+`buildNoteDialogKeyDeletion`) produce the dialog protocol's unsigned rows,
+refusing rows of another dialog or author. The application signs them with the
+notes identity, sends them through its own outbox and retries them.
+
+The context keeps no key material: it reads the session's `AccountNotes`, and
+`senderMsgKey()` returns a copy the caller wipes. After `notes.wipe()` every
+context of that session throws.
+
+`checkNoteWrite` names the identity that signs and proves a row, or refuses
+it: cards are signed by their own identity, everything else by the notes
+identity; receipts, rows of the account, other dialogs and other relations
+(files included) are refused. `planNoteDeletion` plans one phase at a time —
+retract every message, delete the dialog key, remove the list entry — from
+verified, complete state, and is `blocked` while any of it is unknown.
+`noteDialogDirectory` adds dialogs found through the notes identity's
+`dialog_keys` rows without a list entry as unnamed `recovered` dialogs, which
+read and delete only. See [notes to self](docs/notes.md) for the adapter's
+responsibilities and the integration limits.
+
 ### Vouches
 
 ```ts

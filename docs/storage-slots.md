@@ -28,6 +28,9 @@ contract needed for guaranteed concurrent multi-device merge. Parent + 1
 timestamps reduce stale-base writes between sequential SDK writers; they do not
 remove the backend limitation. See [backend dependencies](backend-dependencies.md).
 
+The `notes` slot holds the list of notes to self, one entry per note id,
+written by entry; see [notes to self](notes.md).
+
 The `origins` slot has one entry per venue identity. Removing an entry does
 not erase its keys from historical User Storage versions or other devices.
 
