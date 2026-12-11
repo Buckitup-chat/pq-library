@@ -102,6 +102,27 @@ runs keypair consistency checks, and throws `IdentityKeysError` on failure.
 The ML-DSA signing probe does not detect every possible corruption of a secret
 key; it is not a complete structural validation of all ML-DSA components.
 
+`inspectBackupSigner({ identity, keys })` from `accountBackup` checks the
+required backup keys, the signing public key's `user_hash`, and the secret
+signer's binding. It deliberately does not require the other public keys, so
+recovery can reject a wrong account before a full restore. For adding an
+account to a keyring, `inspectAccountBackup({ identity, keys })` also checks
+the signing, encryption and contact keypairs, both card certificates, the EVM
+private key and the optional guardian seed. A valid verdict contains only the
+account card and exportable keys. Consumers should inspect raw backup data
+before using the field pickers `backupAccountCardOf` and `backupAccountKeysOf`.
+
+`personas` owns the `personas` slot format, index selection and recovery scan
+rules as well as deterministic key derivation. The client supplies card reads;
+an unavailable read never counts as an absent card. `keyring` parses the
+`keyring` slot and admits only accounts whose full card and secrets pass
+`inspectAccountBackup`. A consumer supplies the text for damaged entries.
+`identitySet` walks the accounts and personas reachable from a master with
+caller-supplied slot reads and key opening; it reports incomplete reads,
+deduplicates identities and wipes keys it opened except a requested persona's
+owner. Server transport, local vaults, session changes and UI stay with the
+client.
+
 ### Vault (browser)
 
 ```ts
@@ -362,9 +383,10 @@ The index is an integer from 0 to 2³² − 1 (`MAX_PERSONA_INDEX`); anything
 else throws a `RangeError` before anything is derived. A persona carries every
 key a backup of an account holds (`DerivedAccount`: the identity's keys,
 `evmSkey`, `metaSeed`) and its index; its card name is the one the person
-chooses. The derivation has golden vectors in `tests/personas.test.ts`. The
-list of an account's personas, the choice of the next index and finding
-personas again from their cards belong to the application.
+chooses. The derivation has golden vectors in `tests/personas.test.ts`. The SDK
+owns the `personas` slot format, choosing the next free index and scanning
+verified cards to recover personas. The application reads cards from its
+server and supplies the results to the SDK.
 
 ### Device-link invite
 

@@ -6,6 +6,20 @@ dist-tag.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-11
+
+### Added
+
+- `accountBackup`: signer binding for early recovery checks and full account
+  backup inspection for keyring imports, with typed faults and field pickers.
+  The existing wire payload and key derivations are unchanged.
+- `personas`: slot parsing and patching, free-index selection and recovery
+  scanning from caller-provided card reads.
+- `keyring`: slot format, patching and admission of only inspected account
+  entries, with damage descriptions supplied by the consumer.
+- `identitySet`: bounded traversal of personas and added accounts, including
+  cycle handling, incomplete reads and wiping keys opened during the walk.
+
 ## [1.4.0] - 2026-12-01
 
 ### Added
