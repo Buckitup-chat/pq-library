@@ -40,6 +40,7 @@ and touches no browser storage.
 | Module | Contents |
 |---|---|
 | `identity` | key generation, restoring keys from secret keys (checked), `user_cards` row and certificates, `user_hash`, identity handles, a multi-identity session |
+| `accountSeed` | new accounts: every key derived from one 32-byte seed, its 24-word recovery phrase, checking stored keys against a seed |
 | `vault` | secret keys at rest under a passkey's WebAuthn PRF output |
 | `rows` | canonical payload, `signRow` / `verifyRow`, `sign_hash`, the signable schema of every relation, base64 padding rules, mutations |
 | `transport` | challenge and key proof, `ingest` / `ingest_each` with typed rejections, device identity, read sessions, complete snapshots, live subscriptions |
@@ -48,7 +49,7 @@ and touches no browser storage.
 | `vouch` | `vouch_tokens` issue and retract, scopes |
 | `contactAccess` | a contact's device-storage access: initial grant after a verified QR confirmation, explicit grant and revoke as durable requests, confirmation through verified rows, the state a client shows |
 | `origins` | venue creation, resume and update, `origin_settings` |
-| `personas` | identities an account derives from its own keys and an index |
+| `personas` | identities an account derives from its own keys and an index: v2 with a seed of their own, v1 for existing personas |
 | `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest |
 
 Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,
@@ -85,16 +86,56 @@ Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,
 ### Identity and card
 
 ```ts
-import { generateIdentityKeys, openIdentity, publishUserCard } from '@buckitup/pq-client/identity';
+import { generateAccount, wipeSeededAccount } from '@buckitup/pq-client/accountSeed';
+import { openIdentity, publishUserCard } from '@buckitup/pq-client/identity';
 import { createTransport } from '@buckitup/pq-client/transport';
 
 const server = createTransport({ baseUrl: 'https://chat.example/electric/v1' });
 
-const alice = openIdentity(generateIdentityKeys());
+const account = generateAccount(); // a random account seed and every key derived from it
+const alice = openIdentity(account);
 const card = alice.userCard({ name: 'Alice', ownerTimestamp: Math.floor(Date.now() / 1000) });
 const outcome = await publishUserCard(server, alice, card);
 // outcome.kind === 'results' → outcome.rows[0].kind is 'written' or 'rejected'
+wipeSeededAccount(account); // once the keys are in the vault (§ Vault)
 ```
+
+`generateIdentityKeys()` draws an identity's keys at random, without a seed.
+It is for identities that have no recovery phrase, such as venues; an account
+is made with `generateAccount()`.
+
+### Account seed and recovery phrase
+
+```ts
+import {
+	accountSeedFromPhrase, accountSeedToPhrase, seededAccount,
+} from '@buckitup/pq-client/accountSeed';
+
+const words = accountSeedToPhrase(account.accountSeed); // 24 English words
+const restored = seededAccount(accountSeedFromPhrase(words)); // the same keys again
+```
+
+An account made by `generateAccount()` has a random 32-byte `account_seed`,
+and every key of it derives from that seed with HKDF-SHA3-256:
+IKM = the seed, salt `buckitup/account/v1`, info = the label alone, with the
+labels and lengths of the persona table (§ Personas). `accountFromSeed(seed)`
+derives the keys, `seededAccount(seed)` adds a copy of the seed to them, and
+`wipeSeededAccount` zeroes the seed and every secret key.
+
+The recovery phrase is BIP-39 with the English list: 24 words encoding exactly
+the 32 seed bytes and an 8-bit SHA-256 checksum. There is no PBKDF2 step and no
+passphrase: the words are the seed. `accountSeedFromPhrase` accepts any case
+and whitespace, and throws `RecoveryPhraseError` with reason `length`, `word`
+or `checksum` otherwise.
+
+Wherever the keys are kept, the seed is kept beside them as 64 hex digits,
+`account_seed`, and is checked against them when read: a seeded account has
+all five keys, and each must equal the derived one (`accountSeedMismatch` names
+the first that does not). `accountSeedField(value)` reads a stored field as
+`absent` (undefined), `seed` or `malformed` (anything else, `null` and `""`
+included). An account created before seeds has no field; it is valid and keeps
+its keys, but has no recovery phrase, and none can be added to it. Golden vectors computed
+outside the SDK are in `tests/accountSeed.test.ts`.
 
 `identityKeysFromSecrets({ signSkey, cryptSkey, contactSkey }, { userHash })`
 rebuilds the keys of a known identity, checks the expected public identity and
@@ -112,33 +153,130 @@ private key and the optional guardian seed. A valid verdict contains only the
 account card and exportable keys. Consumers should inspect raw backup data
 before using the field pickers `backupAccountCardOf` and `backupAccountKeysOf`.
 
+The payload's `keys` may carry `account_seed`. Without the field the account
+predates seeds and is checked as before. With it, the account is seeded:
+`inspectAccountBackup` and `inspectBackupSigner` both derive every key from the
+seed and refuse the payload unless the signing, encryption, contact and EVM
+keys and the guardian seed are all present and all the seed's
+(`account_seed_mismatch`, naming the key; `missing` for an absent `meta_seed`).
+A field that is present but not 64 hex digits, `null` and `""` included, is
+fault `account_seed`; it never reads as a seedless account.
+
+For an account derived on the device (from a recovery phrase, or a persona of
+an open account), `matchPublishedCard(account, { row, verified })` says
+whether the server's card is that account's: live (`deleted` otherwise),
+verified by the caller, carrying exactly its public keys and both
+certificates (`publishedIdentityOf`), and its derived keys a healthy backup
+(`mismatch` otherwise). It returns the card's identity and the keys' backup
+encoding; the account's secret keys stay the caller's to wipe.
+`backupAccountKeysOf` keeps a present seed field as it is, and
+`backupAccountKeysFrom(account)` writes the `keys` of a derived or seeded
+account: ML-DSA and ML-KEM keys in padded base64, the others and the seed in
+lowercase hex. A keyring entry is inspected the same way, so an entry whose
+seed does not match is listed as damaged.
+
 `personas` owns the `personas` slot format, index selection and recovery scan
-rules as well as deterministic key derivation. The client supplies card reads;
+rules as well as deterministic key derivation. Personas v1 and v2 share one
+index space: index selection and the card scan check the cards of both
+versions, and a keyring entry's lineage names its version (`version: 2`; none
+for v1). The client supplies card reads;
 an unavailable read never counts as an absent card. `keyring` parses the
 `keyring` slot and admits only accounts whose full card and secrets pass
-`inspectAccountBackup`. A consumer supplies the text for damaged entries.
-`identitySet` walks the accounts and personas reachable from a master with
-caller-supplied slot reads and key opening; it reports incomplete reads,
-deduplicates identities and wipes keys it opened except a requested persona's
-owner. Server transport, local vaults, session changes and UI stay with the
+`inspectAccountBackup`. A consumer supplies the text for damaged entries;
+given the owner's persona hash (`personaHash`), it also lists an entry whose
+persona index does not derive its user_hash as damaged. The persona
+migration writes moved entries with `personaMigrationPatch`, whose
+`$insertOnly` directive the consumer's patch merge applies against every
+base the write is built on. A detach writes its entry as null and a `{ detached_at }`
+tombstone in the record's `detached` map (`readKeyringDetached`); an
+intentional add clears the tombstone. `keyringRestorePatch` writes entries of a
+device's copy of the keyring back only where the base holds nothing of them
+and no tombstone (and, for a v1 persona, no recorded migration of its index); deciding that the record is proven to lack them, and keeping
+the copy, stay with the client. With `overDetached: { [user_hash]: detached_at }`
+an entry is written over a detach instead (`OVER_DETACHED` guard), only while
+the base holds no live entry under it and its tombstone still reads that
+`detached_at`; the tombstone is left as it is. Which detaches predate a backup
+is the client's decision. `planKeyringCopyRestore(record, copy, copyEntries)`
+decides a device copy's write-back to the server's record: the entries it
+holds nothing of, and the copy's tombstones and v1 move records it lacks,
+each guarded again on every base. `planKeyringSnapshotRestore(record,
+snapshot, checked, owner)` decides a backup snapshot's merge: entries kept,
+restored, written over a detach older than `taken_at`, or skipped with a
+reason; a snapshot carries no tombstone. `insertGuardBlocks(base, map, id,
+guard)` is the INSERT_ONLY / OVER_DETACHED check a client's patch merge
+applies on each base. Reading, verifying and writing the record stay with
+the client. A v1 persona whose move the record shows and whose
+entry is gone since (`movedPersonaEnded`) is no longer listed from the legacy
+slot. `identitySet` walks the accounts and personas
+reachable from a master with caller-supplied slot reads and key opening,
+through moved personas' keyrings too, leaving out legacy personas whose
+move each account's own keyring record ended; it reports incomplete reads,
+deduplicates identities, never opens an entry with a false persona lineage,
+and wipes keys it opened except a requested persona's owner.
+`listAccountPersonas` is the reading of one account's legacy slot and
+keyring the walk uses, for a client's own persona list too: every persona
+identity by user_hash, one user_hash per index where a v1 and a v2 persona
+share it, and the indexes the keyring reserves. A move written but not yet
+recorded is listed from the legacy slot or from its entry, as the caller asks
+(`unrecordedMove`). Server transport, local vaults, session changes and UI stay with the
 client.
 
 ### Vault (browser)
 
 ```ts
-import { generateIdentityKeys } from '@buckitup/pq-client/identity';
-import { createPrfVault, openPrfVault, prfLockOf, writeIdentityKeys, openVaultIdentity } from '@buckitup/pq-client/vault';
+import { generateAccount, wipeSeededAccount } from '@buckitup/pq-client/accountSeed';
+import { createPrfVault, openPrfVault, prfLockOf, writeAccountKeys, openVaultIdentity, readAccountSeed } from '@buckitup/pq-client/vault';
 
-const keys = generateIdentityKeys();
+const account = generateAccount();
 const { vault } = await createPrfVault({ name: 'Alice', credentials: navigator.credentials, rpId: location.hostname });
-await writeIdentityKeys(vault, keys);
+await writeAccountKeys(vault, account);
+wipeSeededAccount(account);
 vault.lock();
 
 // later, or on another visit
 const lock = await prfLockOf(vault.id);
 const reopened = await openPrfVault(vault.id, lock!, { credentials: navigator.credentials });
 const alice = await openVaultIdentity(reopened);
+const seed = await readAccountSeed(reopened); // null for an account created before seeds
 ```
+
+`writeAccountKeys` stores `sign_skey` and `crypt_skey` as bytes and
+`contact_skey`, `evm_skey`, `meta_seed` and `account_seed` as lowercase hex;
+`writeIdentityKeys` stores the first three only. When the vault has an
+`account_seed` entry, `readIdentityKeys`, `openVaultIdentity` and
+`readAccountSeed` require it to be 64 hex digits and the EVM key and meta seed
+to be present, check all five keys against it, and otherwise throw
+`IdentityKeysError` with reason `account_seed`. A vault without the entry opens
+as before. `readAccountSeed` returns the very seed that read checked, never a
+second read of the entry.
+
+`writeAccountKeys` copies the account when it is called, before anything
+awaits, so the caller may wipe its own copy as soon as the call returns; the
+writer wipes its copies when done, and storage keeps copies of its own. It
+writes nothing unless that copy is consistent: its keypairs match, its
+`user_hash` is its signing key's, the EVM key is a secp256k1 secret key, the
+meta seed is 32 bytes, and a seed derives all five keys. It writes into a
+vault with no account entries, or one holding only what a failed attempt at
+this same account left, so a failed write is completed by calling it again.
+The seed is written first and the signing key last: a write that stops part
+way leaves no identity to open, and account entries without a seed are always
+a seedless account. A vault holding any entry of another account, or the same
+keys without the seed this write adds (or with one it lacks), is refused with
+`VaultOccupiedError` before anything is written; an account is never replaced
+or upgraded in place, it gets a new vault.
+
+Calls of `writeAccountKeys` for one vault (one `id`; a handle without an `id`
+on its own) run one at a time within a JS realm, so of two accounts written to
+one vault at once exactly one is installed and the other gets
+`VaultOccupiedError`. `readIdentityKeys`, `readAccountSeed` and
+`openVaultIdentity` wait behind such a write, so through any handle in that
+realm they see the account once storage has committed it, or what storage kept
+if the write failed, never keys of a write still under way. Writers in other tabs or workers, and direct `set`
+calls, are not coordinated: the PRF vault keeps a per-realm copy of its
+entries and stores the whole record on each write, so create and fill a vault
+in one tab. When a PRF vault's `set` or `clear` fails, the handle drops that
+per-realm copy and rethrows the storage error unchanged: every handle's next
+read, and a retry, starts from what IndexedDB kept.
 
 Keep `vault.id` (and the user's `user_hash`) somewhere your app can find it;
 the vault itself is an encrypted IndexedDB record.
@@ -387,6 +525,32 @@ chooses. The derivation has golden vectors in `tests/personas.test.ts`. The SDK
 owns the `personas` slot format, choosing the next free index and scanning
 verified cards to recover personas. The application reads cards from its
 server and supplies the results to the SDK.
+
+#### Personas v2
+
+```ts
+import { accountPersonasV2, derivePersonaV2, wipePersonaV2 } from '@buckitup/pq-client/personas';
+
+const persona = derivePersonaV2({ signSkey, cryptSkey }, 0); // persona.accountSeed is its own seed
+wipePersonaV2(persona);
+```
+
+A v2 persona has a seed of its own, and its keys are the account keys of that
+seed (§ Account seed):
+
+```
+persona_seed(P, i) = HKDF-SHA3-256(IKM = P.sign_skey || P.crypt_skey,
+                                   salt = "buckitup/persona/v2",
+                                   info = I2OSP(i, 4) || "seed", L = 32)
+```
+
+The seed, and the recovery phrase it makes, restore that persona as a
+standalone account together with its own personas and notes; HKDF does not run
+backwards, so it reveals neither the parent nor a sibling. `accountPersonasV2`
+derives several indexes from one extract; its `seed(i)` returns a fresh copy
+the caller wipes. Golden vectors for indexes 0, 1, 258 and 2³² − 1 and a nested
+persona are in `tests/personasV2.test.ts`. The v1 functions above stay until
+every v1 persona has a keyring entry; new personas are v2.
 
 ### Device-link invite
 
