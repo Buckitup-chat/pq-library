@@ -84,8 +84,20 @@ export const DERIVED_CARD_NAMES: readonly string[] = [
  */
 export const identityFamily = (parent: ParentKeys, salt: string): IdentityFamily => {
 	const ikm = concatBytes(parent.signSkey, parent.cryptSkey);
+	try {
+		return seedFamily(ikm, salt);
+	} finally {
+		ikm.fill(0);
+	}
+};
+
+/**
+ * The family of `salt` with `ikm` as HKDF input key material instead of a
+ * parent's keys: an account seed's keys are its empty-prefix account. The
+ * caller keeps and wipes `ikm`; `wipe()` wipes the extract.
+ */
+export const seedFamily = (ikm: Uint8Array, salt: string): IdentityFamily => {
 	const prk = hkdfExtract(ikm, salt);
-	ikm.fill(0);
 	let wiped = false;
 	// Seeds are secret: each is wiped once its key is made.
 	const withSeed = <T>(prefix: Uint8Array, label: string, length: number, use: (seed: Uint8Array) => T): T => {
@@ -123,7 +135,11 @@ export const identityFamily = (parent: ParentKeys, salt: string): IdentityFamily
 			evmSkey: secpKey(prefix, 'evm'),
 			metaSeed: withSeed(prefix, 'meta', 32, (seed) => seed.slice()),
 		}),
-		userHash: (prefix = NO_PREFIX) => userHashOf(signKeys(prefix).publicKey),
+		userHash: (prefix = NO_PREFIX) => {
+			const sign = signKeys(prefix);
+			sign.secretKey.fill(0);
+			return userHashOf(sign.publicKey);
+		},
 		signSkey: (prefix = NO_PREFIX) => signKeys(prefix).secretKey,
 		wipe() {
 			wiped = true;

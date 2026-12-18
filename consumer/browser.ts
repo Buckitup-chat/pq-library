@@ -1,6 +1,9 @@
 import sodium from 'libsodium-wrappers';
 import { generateIdentityKeys, openIdentity } from '@buckitup/pq-client/identity';
-import { createPrfVault, openPrfVault, openVaultIdentity, prfLockOf, writeIdentityKeys } from '@buckitup/pq-client/vault';
+import {
+	createPrfVault, openPrfVault, openVaultIdentity, prfLockOf, readAccountSeed, writeAccountKeys, writeIdentityKeys,
+} from '@buckitup/pq-client/vault';
+import { accountSeedToPhrase, seededAccount } from '@buckitup/pq-client/accountSeed';
 import { buildDialogKeyRow, buildMessageRow, dialogHash, openMessageRow } from '@buckitup/pq-client/dialogs';
 import { deriveStorageKey, openJson, sealJson } from '@buckitup/pq-client/storage';
 import { verifyRow } from '@buckitup/pq-client/rows';
@@ -34,6 +37,18 @@ const run = async (): Promise<Check[]> => {
 		if (!lock) throw new Error('no lock record');
 		const reopened = await openPrfVault(vault.id, lock, { credentials: navigator.credentials });
 		checks.push(['vault', (await openVaultIdentity(reopened)).userHash === openIdentity(keys).userHash]);
+
+		const account = seededAccount(Uint8Array.from({ length: 32 }, (_, i) => i));
+		const { vault: seededVault } = await createPrfVault({ name: 'Seeded', credentials: navigator.credentials, rpId: location.hostname });
+		await writeAccountKeys(seededVault, account);
+		seededVault.lock();
+		const seededLock = await prfLockOf(seededVault.id);
+		if (!seededLock) throw new Error('no lock record for the seeded vault');
+		const seededReopened = await openPrfVault(seededVault.id, seededLock, { credentials: navigator.credentials });
+		const seed = await readAccountSeed(seededReopened, { userHash: account.userHash });
+		const identity = await openVaultIdentity(seededReopened, { userHash: account.userHash });
+		checks.push(['seeded vault', seed !== null && accountSeedToPhrase(seed) === accountSeedToPhrase(account.accountSeed)
+			&& identity.userHash === account.userHash]);
 	} catch (e) {
 		checks.push(['error', String((e as Error)?.stack ?? e)]);
 	}

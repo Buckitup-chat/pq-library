@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateIdentityKeys, openIdentity, verifyUserCard, type IdentityHandle } from '@buckitup/pq-client/identity';
+import { cardKeyFields, generateIdentityKeys, openIdentity, verifyUserCard, type IdentityHandle } from '@buckitup/pq-client/identity';
 import { createPrfVault, openVaultIdentity, type PrfVault } from '@buckitup/pq-client/vault';
 import { rowMutation, signRow, verifyRow, type OriginRow, type SignedRow } from '@buckitup/pq-client/rows';
 import { classifyRowResult, createReadSessions, createTransport, subscribeShape, type Transport } from '@buckitup/pq-client/transport';
@@ -17,7 +17,11 @@ import {
 	type StoredContactAccessIntent,
 	type ContactAccessWrite,
 } from '@buckitup/pq-client/contactAccess';
-import { derivePersona, type Persona } from '@buckitup/pq-client/personas';
+import { derivePersona, derivePersonaV2, type Persona, type PersonaV2 } from '@buckitup/pq-client/personas';
+import {
+	accountSeedFromPhrase, accountSeedToPhrase, generateAccount, seededAccount, type SeededAccount,
+} from '@buckitup/pq-client/accountSeed';
+import { backupAccountKeysFrom, inspectAccountBackup } from '@buckitup/pq-client/accountBackup';
 import { createOffer, encodeInvite, parseInvite } from '@buckitup/pq-client/deviceLink';
 import { uploadFileChunks } from '@buckitup/pq-client/fileUpload';
 import { accountNotes } from '@buckitup/pq-client/notes';
@@ -43,7 +47,7 @@ import {
 
 const MODULES = [
 	'identity', 'vault', 'rows', 'transport', 'dialogs', 'origins', 'vouch', 'storage', 'contactAccess', 'personas', 'deviceLink', 'fileUpload',
-	'derivedIdentity', 'notes', 'notesList', 'noteDialog',
+	'derivedIdentity', 'notes', 'notesList', 'noteDialog', 'accountSeed', 'accountBackup',
 ];
 
 const typesOnly = (transport: Transport, me: IdentityHandle) => {
@@ -117,6 +121,10 @@ const main = async () => {
 
 	const persona: Persona = derivePersona(ann.exportKeys(), 0);
 	assert.equal(verifyUserCard(openIdentity(persona).userCard({ name: 'Work', ownerTimestamp: 6 })).status, 'verified');
+	const account: SeededAccount = generateAccount();
+	assert.equal(seededAccount(accountSeedFromPhrase(accountSeedToPhrase(account.accountSeed))).userHash, account.userHash);
+	const personaV2: PersonaV2 = derivePersonaV2(account, 0);
+	assert.equal(inspectAccountBackup({ identity: { ...cardKeyFields(personaV2), name: 'P' }, keys: backupAccountKeysFrom(personaV2) }).ok, true);
 	const offer = createOffer();
 	assert.deepEqual(parseInvite(encodeInvite({ ...offer, origin: 'https://example.org' })), { room: offer.room, fingerprint: offer.fingerprint, origin: 'https://example.org' });
 	await notesSmoke(ann);

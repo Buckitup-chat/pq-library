@@ -42,7 +42,9 @@ export type IdentityKeysMismatch =
 	| 'contact_pkey'
 	| 'sign_keypair'
 	| 'crypt_keypair'
-	| 'contact_keypair';
+	| 'contact_keypair'
+	/** A stored `account_seed` is malformed or does not derive the stored keys. */
+	| 'account_seed';
 
 export class IdentityKeysError extends Error {
 	constructor(readonly reason: IdentityKeysMismatch, message = `identity keys: ${reason} does not match`) {
@@ -60,9 +62,15 @@ export class IdentityClosedError extends Error {
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 
-const contactBytes = (value: Uint8Array | string): Uint8Array =>
+/** A stored secp256k1 contact secret key, hex (as the vault keeps it) or base64. */
+export const contactSkeyBytes = (value: Uint8Array | string): Uint8Array =>
 	typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? hexToBytes(value) : toBytes(value);
 
+/**
+ * Random keys for an identity that has no recovery phrase, such as a venue.
+ * A new account is `generateAccount()` from `accountSeed`: every key of it,
+ * the EVM key and meta seed included, derives from its seed.
+ */
 export const generateIdentityKeys = (): IdentityKeys => {
 	const seed = randomBytes(32);
 	const sign = ml_dsa87.keygen(seed);
@@ -141,7 +149,7 @@ export const identityKeysFromSecrets = (secrets: SecretKeys, expected: ExpectedP
 		};
 		const signSkey = own(toBytes(secrets.signSkey));
 		const cryptSkey = own(toBytes(secrets.cryptSkey));
-		const contactSkey = own(contactBytes(secrets.contactSkey));
+		const contactSkey = own(contactSkeyBytes(secrets.contactSkey));
 		keys = {
 			signSkey,
 			signPkey: ml_dsa87.getPublicKey(signSkey),

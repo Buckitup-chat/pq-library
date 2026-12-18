@@ -4,7 +4,68 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
-## [Unreleased]
+## [1.6.0] - 2026-12-18
+
+### Added
+
+- `accountSeed` derives all five account keys from a random 32-byte seed and
+  encodes the seed as a 24-word BIP-39 English recovery phrase. Use
+  `generateAccount` to create an account and `accountSeedFromPhrase` with
+  `seededAccount` to recover it. The
+  [account seed contract](README.md#account-seed-and-recovery-phrase) documents
+  the derivation and encoding. The word list comes from `@scure/bip39` 1.6.0.
+- `personas` adds [persona/v2](README.md#personas-v2). Each v2 persona has its
+  own seed and recovery phrase. Both versions share an index space, and
+  `scanPersonaCardsByVersion` can recover both identities when verified v1
+  and v2 cards exist at the same index.
+- `accountBackup` adds `matchPublishedCard` to check a caller-verified,
+  undeleted card against the keys of a recovered account or derived persona.
+  It keeps the published certificates and returns the account's backup
+  fields when the card and keys match.
+- `vault` adds `writeAccountKeys` and `readAccountSeed` to store and read an
+  account with its seed. A write can be retried after interruption.
+  `VaultOccupiedError` protects a vault that holds another account or the
+  same account's seedless keys.
+- `keyring` records persona lineage and v1 migration markers alongside the
+  stored keys. `personaMigrationPatch` adds entries with insert-only guards
+  so a retry preserves an existing entry and does not repeat a recorded v1
+  migration.
+- `keyring` records detach timestamps in `detached` while keeping the
+  `null` entry used by 1.5.0 readers. `planKeyringCopyRestore` retains
+  surviving tombstones and migration markers without restoring over a
+  detach. `planKeyringSnapshotRestore` can restore over a detach only when
+  its tombstone predates the snapshot. Consumers can use `insertGuardBlocks`
+  to enforce the patch guards on the revision they write against.
+- `identitySet` adds `listAccountPersonas` to reconcile the legacy persona
+  slot and validated keyring entries. It lists identities by account ID
+  separately from reserved indexes. The caller chooses which listing to use
+  until a v1 move is recorded.
+
+### Changed
+
+- `accountBackup`, `keyring` and `vault` accept an optional `account_seed`.
+  When present, it must be well-formed and match all five stored keys
+  including the guardian meta seed. A v2 persona's keyring entry requires
+  its seed. Existing seedless accounts and v1 personas still open, and the
+  v1 persona and notes derivations are unchanged.
+- `identitySet` opens validated keyring personas with their stored keys and
+  walks their own keyrings. It reports mismatched lineage as damaged, and
+  a legacy listing cannot restore a persona whose recorded move has ended.
+
+### Fixed
+
+- `accountBackup` no longer coerces non-string fields to text during
+  extraction.
+- `vault` discards cached values after a failed PRF vault write or clear.
+  Key and seed reads wait for a concurrent account write in the same
+  JavaScript realm to settle.
+
+### Tests
+
+- Golden vectors for account/v1 and persona/v2, recovery phrase validation,
+  and checks for malformed seeds, key mismatches and interrupted vault writes.
+- Coverage for v1/v2 index collisions, persona migration and lineage, keyring
+  restore guards and published-card matching.
 
 ## [1.5.0] - 2026-12-11
 

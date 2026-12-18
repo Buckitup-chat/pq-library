@@ -97,7 +97,7 @@ await build({
 		const checks = await page.evaluate(() => (window as unknown as { __checks: Promise<Array<[string, unknown]>> }).__checks);
 		console.log(`chromium ${instance.version()} (virtual WebAuthn authenticator with PRF):`, JSON.stringify(checks));
 		const failed = checks.filter(([, ok]) => ok !== true);
-		if (failed.length || checks.length !== 3) throw new Error(`browser check failed: ${JSON.stringify(failed)}`);
+		if (failed.length || checks.length !== 4) throw new Error(`browser check failed: ${JSON.stringify(failed)}`);
 	} finally {
 		await instance.close();
 		server.close();
