@@ -8,10 +8,26 @@ dist-tag.
 
 ### Added
 
-- `checkNoteWrite` takes a note's attachments: `files` and `file_chunks` rows
-  whose `uploader_hash` is the notes identity, signed by it. A file of another
-  uploader is `wrong_author`; a recovered dialog takes only a deleted file. The
-  wire format and the upload protocol are unchanged.
+- `messaging`: two-party messaging for a UI, as BuckitUp's partner sites
+  use it between a guest and a venue. `createMessagingClient` starts an
+  identity from a source and publishes its card (`startIdentity`), renames
+  the card (`renameCard`), sends a note without a session (`send`), and
+  opens a live chat (`openChat`), a venue's inbox of guests
+  (`openVenueInbox`) and an owner's venues (`openOwner`). Sessions are
+  observable stores. `prfVaultSource` keeps the identity in a passkey
+  vault; its `create()` stores a whole account with its seed
+  (`writeAccountKeys`). See [Messaging](README.md#messaging).
+- `cardCache` reads a user's card verified (`readVerifiedCard`) and caches
+  found cards. `dialogSend.sendMessage` writes one message, with the
+  sender's `dialog_keys` row first when the server has none, and refuses
+  content over `MESSAGE_CONTENT_MAX` before writing anything.
+  `dialogReader` opens a dialog's rows for one identity, with the opened
+  parts. `chat`, `venueInbox`, `venueOwner`, `identitySource` and `store`
+  are the modules `messaging` gathers.
+- `checkNoteWrite` accepts attachment manifests and chunks whose
+  `uploader_hash` is the notes identity. It rejects a different uploader
+  with `wrong_author`. A recovered note can retract a file. The wire
+  format and upload protocol are unchanged.
 
 ## [1.6.0] - 2026-12-18
 

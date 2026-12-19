@@ -141,6 +141,11 @@ between fields).
   leave a `T`-only code equal on both screens. With the fingerprints in it,
   the two screens differ whenever the channel does not join the two phones.
 
+**Threat model.** The handshake assumes both phones are physically present,
+each camera reading the other's screen. Running it over a video call is out
+of scope and not protected: a party in the middle of the call can relay the
+codes between two sessions in which it is the counterpart of each.
+
 ## 5. Sequence
 
 Each device runs the same state machine. "Show" means render as the QR under
