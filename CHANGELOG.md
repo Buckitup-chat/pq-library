@@ -4,6 +4,15 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [Unreleased]
+
+### Added
+
+- `checkNoteWrite` takes a note's attachments: `files` and `file_chunks` rows
+  whose `uploader_hash` is the notes identity, signed by it. A file of another
+  uploader is `wrong_author`; a recovered dialog takes only a deleted file. The
+  wire format and the upload protocol are unchanged.
+
 ## [1.6.0] - 2026-12-18
 
 ### Added

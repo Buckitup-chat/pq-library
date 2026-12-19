@@ -228,7 +228,7 @@ export const openNoteMessage = (
 export type NoteWriteRefusal =
 	/** Receipts are never written in a note: the peer never reads. */
 	| 'receipt'
-	/** Not a relation a note writes (files wait for attachment support). */
+	/** Not a relation a note writes. */
 	| 'not_a_note_relation'
 	| 'wrong_dialog'
 	| 'wrong_author'
@@ -245,11 +245,17 @@ export type NoteWriteCheck = { ok: true; signer: string } | { ok: false; reason:
  * proves the request. Cards are signed by their own identity: the peer signs
  * only its card. Every other row is the notes identity's, never the account's.
  *
+ * A note's attachments are files as in any dialog, uploaded by the notes
+ * identity: its manifest (`files`) and chunk rows (`file_chunks`) name it as
+ * `uploader_hash`. They carry no dialog hash; what ties a file to the note is
+ * the note's message that carries it, and a reader holds the manifest and
+ * chunks to that message's sender.
+ *
  * A recovered dialog takes the same rows as a named one, with one rule for
  * every relation: only a row with `deleted_flag` set — a retraction, a
- * deleted dialog key, a withdrawn reaction. A card is never a deletion, so a
- * recovered dialog takes none. A row of the wrong dialog or author is refused
- * for that reason first.
+ * deleted dialog key, a withdrawn reaction, a deleted file. A card or a chunk
+ * is never a deletion, so a recovered dialog takes none. A row of the wrong
+ * dialog or author is refused for that reason first.
  */
 export const checkNoteWrite = (ctx: NoteDialogContext, relation: string, row: Record<string, unknown>): NoteWriteCheck => {
 	const refuse = (reason: NoteWriteRefusal): NoteWriteCheck => ({ ok: false, reason });
@@ -271,6 +277,10 @@ export const checkNoteWrite = (ctx: NoteDialogContext, relation: string, row: Re
 		case 'dialog_message_reactions':
 			if (row.dialog_hash !== ctx.dialogHash) return refuse('wrong_dialog');
 			if (row.reactor_hash !== ctx.authorHash) return refuse('wrong_author');
+			return author;
+		case 'files':
+		case 'file_chunks':
+			if (row.uploader_hash !== ctx.authorHash) return refuse('wrong_author');
 			return author;
 		case 'dialog_message_receipts':
 			return refuse('receipt');

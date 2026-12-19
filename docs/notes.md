@@ -83,6 +83,15 @@ frontend's storage pipeline, `$keyed: ['notes']`).
   card already. Hold the cards on a server without an owner.
 - Supply the dialog's current reference map to message and retraction
   builders, as for any dialog.
+- Upload a note's attachments as the notes identity, over the ordinary file
+  protocol (`fileUpload`): chunks signed by it, the manifest proven by it, and
+  the notes identity's card on the server before the first chunk, since the
+  server checks each chunk's signature against the uploader's card.
+  `checkNoteWrite` takes `files` and `file_chunks` rows whose `uploader_hash`
+  is the notes identity. These rows carry no dialog hash: a note's message
+  that carries the file ties it to the note, and a reader holds the manifest
+  and chunks to that message's sender, as in any dialog. Read them as the
+  notes identity, never with the account's read session.
 - Wipe `AccountNotes` when the session ends: every context of the session then
   refuses to derive keys.
 
@@ -117,7 +126,7 @@ the others are returned in `ignored`.
 A recovered dialog has no note id: it cannot be derived from a peer hash, and
 a new entry would mint a new id, which is another dialog. It stays unnamed. Its
 context reads and deletes only: `checkNoteWrite` accepts only rows with
-`deleted_flag` set, and no cards.
+`deleted_flag` set, and no cards or file chunks.
 
 ## Integration limitations
 
@@ -142,8 +151,5 @@ These are not established by the SDK's tests, which run against a fake server.
   depth cannot keep notes on that server. Not exercised by the SDK.
 - **Server owner.** A derived card must never make a server its owner; holding
   card publication on an ownerless server is the application's.
-- **Attachments.** `files` rows carry no dialog hash and are refused by
-  `checkNoteWrite` until attachment support defines how a note owns them.
-
 Multi-device, live-service and access-mode acceptance belongs to the
 application's integration testing.
