@@ -104,6 +104,8 @@ export function createMessagingClient(options: MessagingClientOptions): Messagin
 	const cards = createCardCache(transport);
 	const now = options.now ?? nowSeconds;
 	const { retryDelayMs } = options;
+	// Pairs whose dialog key a send of ours already saw or wrote, as a chat remembers it.
+	const keyReady = new Set<string>();
 
 	const publishCard = async (identity: IdentityHandle, name: string): Promise<StartIdentityCard> => {
 		const existing = await cards.read(identity.userHash);
@@ -170,7 +172,12 @@ export function createMessagingClient(options: MessagingClientOptions): Messagin
 		async send(me, peerHash, content) {
 			const peer = await cards.read(peerHash);
 			const peerCard = peer.kind === 'found' ? peer.card : null;
-			return sendMessage({ transport, identity: me, peerHash, peerCard, parts: partsOf(content), now });
+			const pair = `${me.userHash} ${peerHash}`;
+			const result = await sendMessage({ transport, identity: me, peerHash, peerCard, parts: partsOf(content), dialogKeyReady: keyReady.has(pair), now });
+			// A failed send checks the key again next time: it may be gone.
+			if (result.kind === 'sent') keyReady.add(pair);
+			else keyReady.delete(pair);
+			return result;
 		},
 		openVenueInbox: (venue) => openVenueInbox({ transport, cards, venue, retryDelayMs }),
 		openOwner: (owner) => openOwner({ transport, owner, now }),
