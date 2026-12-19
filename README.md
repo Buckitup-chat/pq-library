@@ -50,6 +50,7 @@ and touches no browser storage.
 | `contactAccess` | a contact's device-storage access: initial grant after a verified QR confirmation, explicit grant and revoke as durable requests, confirmation through verified rows, the state a client shows |
 | `origins` | venue creation, resume and update, `origin_settings` |
 | `personas` | identities an account derives from its own keys and an index: v2 with a seed of their own, v1 for existing personas |
+| `messaging` | two-party messaging on top of `dialogs`: identities kept in a passkey vault, verified cards, a live chat, a venue's inbox of guests, the owner's venues; sessions are observable stores for any UI |
 | `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest |
 
 Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,
@@ -618,6 +619,66 @@ The context's `storage` and `sessions` must belong to `owner`; anything else
 throws `TypeError`. In access mode `trust` pass the owner's read sessions as
 `sessions` (for `origins` and `origin_settings`) and to `createUserStorage`
 (for `user_storage`); `user_cards` and `vouch_tokens` are not gated.
+
+### Messaging
+
+```ts
+import { createMessagingClient, prfVaultSource } from '@buckitup/pq-client/messaging';
+
+const client = createMessagingClient({ serverUrl: '/electric/v1' });
+const source = prfVaultSource({
+	storageKey: 'shop:buckitup', passkeyName: 'Shop',
+	sodium: () => import('libsodium-wrappers').then((m) => m.default),
+});
+
+// On a click: a passkey prompt needs a user gesture.
+const { identity, card } = await client.startIdentity(source, { name: 'Anna' });
+const chat = client.openChat(identity, venueHash);
+const stop = chat.subscribe(() => render(chat.getSnapshot())); // peer, connection, messages, sending, error
+await chat.send('Is the terrace open?');
+await chat.send([{ kind: 'text', text: 'Table 4' }, photo]); // photo: an inline_image part
+stop();
+chat.dispose();
+await client.send(identity, venueHash, 'One more thing'); // no session: a note from a form
+
+// The venue's side, on the owner's device.
+const owner = client.openOwner(ownerIdentity);
+const venue = await owner.openVenue(originHash); // the venue's identity from the origins slot
+const inbox = client.openVenueInbox(venue!); // threads: guestHash, guestName, last, messageCount
+const thread = client.openChat(venue!, guestHash);
+```
+
+- **Sessions are stores.** A chat, an inbox and an owner session each have
+  `getSnapshot` and `subscribe`, the shape React's `useSyncExternalStore`
+  takes; a snapshot is replaced, never changed. Dispose each session.
+- **`startIdentity`** opens the keys the source holds, or creates and saves
+  new ones, then publishes the identity's card unless the server has a
+  verified one. The identity is open whatever happened to the card
+  (`card.kind`). `renameCard` changes the card's name. Cards are public: the
+  name is seen by everyone who reads the card.
+- **Sources.** `prfVaultSource` keeps the keys in a passkey vault, one vault
+  per `storageKey`; `create()` makes a whole account with its seed, as
+  BuckitUp's app does (`writeAccountKeys`), and `save(keys)` keeps the given
+  keys only. `memorySource` lives in memory. `devLocalSource` keeps secret
+  keys in plain localStorage and is for development only.
+- **Messages.** A `ChatMessage` has the opened `parts` and their one-line
+  `text` (`previewText`). A peer's message is `waiting_key` until the peer's
+  card and `dialog_keys` row are read; the chat reads them again a few times
+  while one waits. A message this client wrote is `local` until the live
+  shape brings it. An inbox's `last` carries the text alone (`parts` empty),
+  so a photo's bytes do not stay in memory for the list.
+- **Size.** `send` and `sendMessage` seal the content before writing
+  anything and refuse more than `MESSAGE_CONTENT_MAX` (1 MB of
+  `content_b64`) as `invalid` / `too_large`. Keep an inline image's base64
+  within `INLINE_OBJECT_SOFT_MAX` (500 KB): scale it down before sending.
+- **Connections.** A chat holds one long-poll (`dialog_messages` of its
+  dialog). An inbox holds two: `dialog_keys` addressed to the venue, and
+  `dialog_messages` of every guest's dialog, subscribed again when a guest
+  arrives. The second where-clause grows with the guests; a venue with
+  thousands of guests needs paging or a server-side view.
+- **Access mode `open` only.** The sessions take no read sessions yet: under
+  `trust` a chat's connection is `failed` with "the server requires a read
+  session".
 
 ### File upload
 

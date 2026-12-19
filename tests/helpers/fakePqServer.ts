@@ -2,12 +2,13 @@ import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
 import { createTransport, type Mutation } from '@buckitup/pq-client/transport';
 import { SIGNABLE, toBytes, verifyRow } from '@buckitup/pq-client/rows';
-import { verifyUserCard } from '@buckitup/pq-client/verifyCard';
+import { userHashOf, verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
 type Row = Record<string, unknown>;
 
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 const text = (status: number, body: string) => new Response(body, { status, headers: { 'content-type': 'text/plain' } });
 
 const KEYS: Record<string, string[]> = {
@@ -51,6 +52,8 @@ export type FaultMode = 'before-commit' | 'after-commit';
 
 export interface FakePqServerOptions {
 	trust?: { readers: Set<string> };
+	/** How long a live shape request waits for a change before answering up-to-date with nothing. */
+	liveWaitMs?: number;
 }
 
 export interface FakePqServer {
@@ -60,8 +63,33 @@ export interface FakePqServer {
 	pendingReviews: Set<string>;
 	hold(match: (path: string, body: Row | null) => boolean): () => void;
 	fault(match: (path: string, body: Row | null) => boolean, mode: FaultMode): void;
+	/** Refuse every write proved by this identity, as the access gate refuses one with no vouch chain. */
+	deny(userHash: string): void;
+	rows(table: string): Row[];
 	fetch: typeof fetch;
 }
+
+interface LogEntry {
+	seq: number;
+	table: string;
+	key: string;
+	operation: 'insert' | 'update';
+	value: Row;
+}
+
+const WHERE_TERM = /^(\w+)\s*(?:=\s*('(?:[^']|'')*')|IN\s*\((.*)\))$/i;
+const QUOTED = /'((?:[^']|'')*)'/g;
+
+/** The where clauses the SDK sends: col = 'v', col IN ('a', 'b'), n=n. */
+const whereMatcher = (where: string): ((row: Row) => boolean) => {
+	const terms = where.split(' AND ').map((c) => c.trim()).filter((c) => !/^\d+=\d+$/.test(c)).map((c) => {
+		const m = WHERE_TERM.exec(c);
+		if (!m) throw new Error(`fake server cannot parse where: ${c}`);
+		const values = [...(m[2] ?? m[3]).matchAll(QUOTED)].map((q) => q[1].replace(/''/g, "'"));
+		return { col: m[1], values: new Set(values) };
+	});
+	return (row) => terms.every(({ col, values }) => values.has(String(row[col])));
+};
 
 const timeoutError = () => new DOMException('The operation timed out.', 'TimeoutError');
 
@@ -73,8 +101,20 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 	const pendingReviews = new Set<string>();
 	const holds: Array<{ match: (path: string, body: Row | null) => boolean; gate: Promise<void> }> = [];
 	const faults: Array<{ match: (path: string, body: Row | null) => boolean; mode: FaultMode }> = [];
+	const denied = new Set<string>();
+	const log: LogEntry[] = [];
+	const staged: Omit<LogEntry, 'seq'>[] = [];
+	const waiters = new Set<() => void>();
+	const liveWaitMs = options.liveWaitMs ?? 250;
+	let seq = 0;
 	let n = 0;
 	let txid = 1000;
+
+	/** The rows written since the last commit go on the shape log. */
+	const commit = () => {
+		for (const entry of staged.splice(0)) log.push({ seq: ++seq, ...entry });
+		for (const wake of [...waiters]) wake();
+	};
 
 	const card = (userHash: unknown) => tables.get('user_cards')!.get(String(userHash)) as UserCardRow | undefined;
 	const pkeyOf = (userHash: unknown) => card(userHash)?.sign_pkey ?? null;
@@ -156,9 +196,9 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const existing = table.get(key);
 		if (type === 'update' && !existing) return refuseText('Invalid operation');
 		const row = type === 'insert' ? incoming : { ...existing, ...incoming };
-		if (!proverFor(relation, type, row, existing).some((pkey) => proves(challenge, signature, pkey))) {
-			return refuseText('Invalid operation');
-		}
+		const prover = proverFor(relation, type, row, existing).find((pkey) => proves(challenge, signature, pkey));
+		if (!prover) return refuseText('Invalid operation');
+		if (denied.has(userHashOf(toBytes(prover)))) return refuse(403, { error: 'not_in_trust_chain', max_depth: 7 });
 		if (relation === 'origins' && type === 'update' && pendingReviews.has(String(row.origin_hash))) {
 			return refuseText('Cannot modify origin while reviews are pending moderation');
 		}
@@ -176,6 +216,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const stored: Row = {};
 		for (const field of [...Object.keys(SIGNABLE[relation]), 'sign_b64', ...(row.sign_hash !== undefined ? ['sign_hash'] : [])]) stored[field] = row[field];
 		table.set(key, stored);
+		staged.push({ table: relation, key, operation: type === 'insert' ? 'insert' : 'update', value: stored });
 		return null;
 	};
 
@@ -185,14 +226,35 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		return challenge;
 	};
 
-	const shapeRows = (table: string, where: string) => {
-		const conditions = where.split(' AND ').map((c) => c.trim()).filter((c) => !/^\d+=\d+$/.test(c));
-		const wanted = conditions.map((c) => {
-			const m = /^(\w+)\s*=\s*'((?:[^']|'')*)'$/.exec(c);
-			if (!m) throw new Error(`fake server cannot parse where: ${c}`);
-			return [m[1], m[2].replace(/''/g, "'")] as const;
-		});
-		return [...tables.get(table)!.values()].filter((row) => wanted.every(([col, val]) => String(row[col]) === val));
+	/** Electric's log: the snapshot at offset -1, then the changes past an offset, long-polled when live. */
+	const shapeLog = async (table: string, url: URL, signal: AbortSignal | null | undefined) => {
+		const match = whereMatcher(url.searchParams.get('where') ?? '');
+		const offset = url.searchParams.get('offset') ?? '-1';
+		const handle = url.searchParams.get('handle') ?? `h${++n}`;
+		const answer = (messages: Row[]) =>
+			json(200, [...messages, { headers: { control: 'up-to-date' } }], { 'electric-handle': handle, 'electric-offset': `${seq}_0`, 'electric-up-to-date': '' });
+		if (offset === '-1') {
+			const rows = [...tables.get(table)!.values()].filter(match);
+			return answer(rows.map((row) => ({ key: keyOf(table, row), value: onWire(table, row), headers: { operation: 'insert' } })));
+		}
+		const from = Number(offset.split('_')[0]);
+		const since = () =>
+			log.filter((e) => e.seq > from && e.table === table && match(e.value)).map((e) => ({ key: e.key, value: onWire(table, e.value), headers: { operation: e.operation } }));
+		if (!since().length && url.searchParams.get('live') === 'true') {
+			await new Promise<void>((resolve, reject) => {
+				const done = () => {
+					clearTimeout(timer);
+					waiters.delete(wake);
+					signal?.removeEventListener('abort', abort);
+				};
+				const wake = () => since().length && (done(), resolve());
+				const abort = () => (done(), reject(signal?.reason ?? new DOMException('aborted', 'AbortError')));
+				const timer = setTimeout(() => (done(), resolve()), liveWaitMs);
+				waiters.add(wake);
+				signal?.addEventListener('abort', abort, { once: true });
+			});
+		}
+		return answer(since());
 	};
 
 	const onWire = (table: string, row: Row): Row => {
@@ -244,8 +306,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : null;
 				if (!token || sessions.get(token) !== shape) return json(401, { error: 'read_session_required', shape });
 			}
-			const rows = shapeRows(table, url.searchParams.get('where') ?? '');
-			return json(200, [...rows.map((row) => ({ key: keyOf(table, row), value: onWire(table, row), headers: { operation: 'insert' } })), { headers: { control: 'up-to-date' } }]);
+			return shapeLog(table, url, init?.signal);
 		}
 		const auth = body?.auth as Row | undefined;
 		const challenge = takeChallenge(auth);
@@ -257,21 +318,25 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				const refusal = apply(m, challenge, String(auth?.signature));
 				if (refusal) {
 					for (const [t, m2] of snapshot) tables.set(t, m2);
+					staged.length = 0;
 					return refusal.response();
 				}
 			}
+			commit();
 			if (fault === 'after-commit') throw timeoutError();
 			return json(200, { txid: ++txid });
 		}
 		if (path === '/ingest_each') {
 			const results = mutations.map((m, index) => {
 				const refusal = apply(m, challenge, String(auth?.signature));
+				commit();
 				if (!refusal) return { index, status: 'ok', txid: ++txid };
 				return 'status' in refusal.row ? { index, ...refusal.row } : { index, status: 'error', ...refusal.row };
 			});
 			if (fault === 'after-commit') throw timeoutError();
 			const failed = results.filter((r) => r.status === 'error');
-			return json(failed.length ? 422 : 200, { results });
+			const gated = failed.every((r) => (r as Row).error === 'not_in_trust_chain');
+			return json(!failed.length ? 200 : gated ? 403 : 422, { results });
 		}
 		return json(404, { error: 'not found' });
 	}) as typeof fetch;
@@ -295,5 +360,9 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		fault(match, mode) {
 			faults.push({ match, mode });
 		},
+		deny(userHash) {
+			denied.add(userHash);
+		},
+		rows: (table) => [...(tables.get(table)?.values() ?? [])],
 	};
 }

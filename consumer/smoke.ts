@@ -44,10 +44,11 @@ import {
 	planNoteDeletion,
 	type NoteDeletionPlan,
 } from '@buckitup/pq-client/noteDialog';
+import { createMessagingClient, memorySource, type ChatSession, type MessagingClient } from '@buckitup/pq-client/messaging';
 
 const MODULES = [
 	'identity', 'vault', 'rows', 'transport', 'dialogs', 'origins', 'vouch', 'storage', 'contactAccess', 'personas', 'deviceLink', 'fileUpload',
-	'derivedIdentity', 'notes', 'notesList', 'noteDialog', 'accountSeed', 'accountBackup',
+	'derivedIdentity', 'notes', 'notesList', 'noteDialog', 'accountSeed', 'accountBackup', 'messaging',
 ];
 
 const typesOnly = (transport: Transport, me: IdentityHandle) => {
@@ -60,7 +61,9 @@ const typesOnly = (transport: Transport, me: IdentityHandle) => {
 	const vault: Promise<{ vault: PrfVault }> = createPrfVault({ name: 'x', credentials: navigator.credentials, rpId: 'example.invalid' });
 	const handle: Promise<IdentityHandle> = vault.then(({ vault: v }) => openVaultIdentity(v));
 	const notesList: NotesList = createNotesList(storage);
-	return [signB64, sessions, subscribeShape(transport, { table: 'user_cards', sessions }), created, vouched, handle, notesList];
+	const messaging: MessagingClient = createMessagingClient({ serverUrl: 'https://example.invalid/electric/v1' });
+	const chat: ChatSession = messaging.openChat(me, me.userHash);
+	return [signB64, sessions, subscribeShape(transport, { table: 'user_cards', sessions }), created, vouched, handle, notesList, chat];
 };
 
 const main = async () => {
@@ -128,6 +131,9 @@ const main = async () => {
 	const offer = createOffer();
 	assert.deepEqual(parseInvite(encodeInvite({ ...offer, origin: 'https://example.org' })), { room: offer.room, fingerprint: offer.fingerprint, origin: 'https://example.org' });
 	await notesSmoke(ann);
+	const source = memorySource();
+	await source.save(ann.exportKeys());
+	assert.equal(openIdentity((await source.load())!).userHash, ann.userHash);
 	console.log('functional smoke: ok');
 };
 
