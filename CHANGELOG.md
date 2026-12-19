@@ -4,7 +4,7 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
-## [1.7.0] - 2026-12-18
+## [1.7.0] - 2026-12-19
 
 ### Added
 
@@ -24,6 +24,10 @@ dist-tag.
   `dialogReader` opens a dialog's rows for one identity, with the opened
   parts. `chat`, `venueInbox`, `venueOwner`, `identitySource` and `store`
   are the modules `messaging` gathers.
+- `checkNoteWrite` accepts attachment manifests and chunks whose
+  `uploader_hash` is the notes identity. It rejects a different uploader
+  with `wrong_author`. A recovered note can retract a file. The wire
+  format and upload protocol are unchanged.
 
 ## [1.6.0] - 2026-12-18
 

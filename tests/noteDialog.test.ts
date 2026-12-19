@@ -139,6 +139,17 @@ describe('note writes', () => {
 			.toEqual({ ok: true, signer: ctx.authorHash });
 	});
 
+	it('include files the notes identity uploads, and no file of another uploader', () => {
+		const manifest = { file_id: 'f_1', uploader_hash: ctx.authorHash, deleted_flag: false };
+		const chunk = { file_id: 'f_1', chunk_index: 0, uploader_hash: ctx.authorHash };
+		expect(checkNoteWrite(ctx, 'files', manifest)).toEqual({ ok: true, signer: ctx.authorHash });
+		expect(checkNoteWrite(ctx, 'file_chunks', chunk)).toEqual({ ok: true, signer: ctx.authorHash });
+		for (const uploader of [fixed.userHash, ctx.peerHash, undefined]) {
+			expect(checkNoteWrite(ctx, 'files', { ...manifest, uploader_hash: uploader })).toEqual({ ok: false, reason: 'wrong_author' });
+			expect(checkNoteWrite(ctx, 'file_chunks', { ...chunk, uploader_hash: uploader })).toEqual({ ok: false, reason: 'wrong_author' });
+		}
+	});
+
 	it('never include receipts, rows of the account or the peer, other dialogs, or other relations', () => {
 		const account = fixed.userHash;
 		const refused = (relation: string, row: Record<string, unknown>) => checkNoteWrite(ctx, relation, row);
@@ -150,7 +161,6 @@ describe('note writes', () => {
 		expect(refused('dialog_keys', { ...key, sender_hash: ctx.peerHash })).toEqual({ ok: false, reason: 'wrong_author' });
 		expect(refused('dialog_keys', { ...key, peer_hash: account })).toEqual({ ok: false, reason: 'wrong_peer' });
 		expect(refused('dialog_messages', { ...message, dialog_hash: noteDialogContext(notes, OTHER).dialogHash })).toEqual({ ok: false, reason: 'wrong_dialog' });
-		expect(refused('files', { uploader_hash: ctx.authorHash })).toEqual({ ok: false, reason: 'not_a_note_relation' });
 		expect(refused('user_storage', { user_hash: ctx.authorHash })).toEqual({ ok: false, reason: 'not_a_note_relation' });
 	});
 
@@ -174,7 +184,8 @@ describe('note writes', () => {
 	it('in a recovered dialog follow one rule for every relation: deletions only, and no cards', () => {
 		const recovered = recoveredNoteDialogContext(notes, ctx.peerHash);
 		const reaction = { dialog_hash: ctx.dialogHash, reactor_hash: ctx.authorHash, deleted_flag: false };
-		const rows: Array<[string, Record<string, unknown>]> = [['dialog_keys', key], ['dialog_messages', message], ['dialog_message_reactions', reaction]];
+		const manifest = { file_id: 'f_1', uploader_hash: ctx.authorHash, deleted_flag: false };
+		const rows: Array<[string, Record<string, unknown>]> = [['dialog_keys', key], ['dialog_messages', message], ['dialog_message_reactions', reaction], ['files', manifest]];
 		for (const [relation, row] of rows) {
 			expect(checkNoteWrite(recovered, relation, row)).toEqual({ ok: false, reason: 'recovered_note' });
 			expect(checkNoteWrite(recovered, relation, { ...row, deleted_flag: 'true' })).toEqual({ ok: true, signer: ctx.authorHash });
@@ -186,7 +197,9 @@ describe('note writes', () => {
 		expect(checkNoteWrite(recovered, 'dialog_messages', { ...message, sender_hash: fixed.userHash, deleted_flag: true })).toEqual({ ok: false, reason: 'wrong_author' });
 		expect(checkNoteWrite(recovered, 'dialog_message_reactions', { ...reaction, reactor_hash: fixed.userHash, deleted_flag: true })).toEqual({ ok: false, reason: 'wrong_author' });
 		expect(checkNoteWrite(recovered, 'dialog_message_receipts', { dialog_hash: ctx.dialogHash })).toEqual({ ok: false, reason: 'receipt' });
-		expect(checkNoteWrite(recovered, 'files', { uploader_hash: ctx.authorHash, deleted_flag: true })).toEqual({ ok: false, reason: 'not_a_note_relation' });
+		expect(checkNoteWrite(recovered, 'file_chunks', { file_id: 'f_1', chunk_index: 0, uploader_hash: ctx.authorHash }))
+			.toEqual({ ok: false, reason: 'recovered_note' });
+		expect(checkNoteWrite(recovered, 'files', { ...manifest, uploader_hash: fixed.userHash, deleted_flag: true })).toEqual({ ok: false, reason: 'wrong_author' });
 	});
 });
 
