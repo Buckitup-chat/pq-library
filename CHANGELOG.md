@@ -4,7 +4,7 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-19
 
 ### Added
 
