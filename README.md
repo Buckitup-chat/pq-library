@@ -617,8 +617,8 @@ The handle in a `created` result and in `openOrigin` belongs to the caller,
 who closes it. `updateOrigin` signs as the owner by default; with
 `signer: 'venue'` it loads V and closes that handle when finished.
 `setOriginSetting` loads V and closes that handle when finished.
-`ensureOriginSetting` writes an absent or deleted setting as V, else answers
-`unchanged` or `kept` (unless `keepExplicit: false`); `readOriginSetting` reads one verified.
+`ensureOriginSetting` writes an absent setting as V, else answers `unchanged`
+or `kept` (another value or a removal, unless `keepExplicit: false`); `readOriginSetting` reads one verified.
 The context's `storage` and `sessions` must belong to `owner`; anything else
 throws `TypeError`. In access mode `trust` pass the owner's read sessions as
 `sessions` (for `origins` and `origin_settings`) and to `createUserStorage`

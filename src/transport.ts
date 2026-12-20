@@ -117,6 +117,14 @@ export interface IngestOptions extends RequestOptions {
 }
 
 /**
+ * Options of POST /ingest_each. It carries no nonce: an IngestOptions value
+ * with one does not type-check here, rather than lose its nonce on the way.
+ */
+export interface IngestEachOptions extends RequestOptions {
+	nonce?: never;
+}
+
+/**
  * A review write token nonce as the service makes them: 24 random bytes,
  * base64url without padding (chat ReviewBot.TokenCreator.generate_nonce).
  */
@@ -136,9 +144,9 @@ export interface Transport {
 	/** A fresh challenge, signed: the `auth` object a write carries. */
 	prove(sign: Signer, opts?: RequestOptions): Promise<{ challenge_id: string; signature: string }>;
 	/** POST /ingest_each, answered as it came: callers that classify failures themselves read the body. */
-	ingestEachResponse(mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<Response>;
+	ingestEachResponse(mutations: Mutation[], sign: Signer, opts?: IngestEachOptions): Promise<Response>;
 	/** POST /ingest_each with the per-row results checked against the request. */
-	ingestEach(mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<IngestEachOutcome>;
+	ingestEach(mutations: Mutation[], sign: Signer, opts?: IngestEachOptions): Promise<IngestEachOutcome>;
 	/** POST /ingest, one transaction. `nonce` goes into `auth`; a malformed one throws TypeError before anything is sent. */
 	ingest(mutations: Mutation[], sign: Signer, opts?: IngestOptions): Promise<IngestOutcome>;
 	deviceIdentity(opts?: RequestOptions): Promise<DeviceIdentity>;
@@ -287,7 +295,7 @@ export function createTransport(options: TransportOptions): Transport {
 		}, opts);
 	};
 
-	const ingestEachResponse = (mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<Response> =>
+	const ingestEachResponse = (mutations: Mutation[], sign: Signer, opts?: IngestEachOptions): Promise<Response> =>
 		write('/ingest_each', mutations, sign, opts);
 
 	const readShapeChunk = async <T>(request: ShapeRequest, opts: RequestOptions & { authorization?: string } = {}): Promise<ShapeChunk<T>> => {

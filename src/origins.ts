@@ -324,7 +324,7 @@ export const readOriginSetting = async (ctx: OriginContext, originHash: string, 
 type SettingUnwritten =
 	/** The stored live value is the one asked for. */
 	| { kind: 'unchanged'; row: OriginSettingRow }
-	/** A live value someone set explicitly differs, and `keepExplicit` kept it. */
+	/** Someone chose explicitly (a different live value, or a removal: `row` is the tombstone), and `keepExplicit` kept it. */
 	| { kind: 'kept'; row: OriginSettingRow };
 
 type SettingPlan<R extends SettingUnwritten> = { write: string } | { done: R };
@@ -388,11 +388,13 @@ export type EnsureOriginSetting = OriginWrite<OriginSettingRow> | SettingUnwritt
 
 /**
  * Makes sure setting `key` has a value, without undoing someone's choice: an
- * absent or deleted setting is written (signed and proved by the venue), an
- * equal live value is left alone, and a different live value is kept unless
- * `keepExplicit` is false. V's keys are opened only for a write, so leaving a
- * value needs none. A write refused on a stale base is decided again on a
- * fresh read, so a value another device set meanwhile is kept too.
+ * absent setting is written (signed and proved by the venue), an equal live
+ * value is left alone, and a different live value or a removal (a tombstone,
+ * `deleted_flag`) is an explicit choice, kept unless `keepExplicit` is false.
+ * V's keys are opened only for a write, so leaving a value needs none; a row
+ * that verifies only against V's own key stays `unverified` on a device
+ * without them. A write refused on a stale base is decided again on a fresh
+ * read, so a value another device set meanwhile is kept too.
  */
 export const ensureOriginSetting = async (
 	ctx: OriginContext,
@@ -404,8 +406,8 @@ export const ensureOriginSetting = async (
 	assertContext(ctx);
 	checkOriginSetting(key, value);
 	const plan = (current: OriginSettingRow | null): SettingPlan<SettingUnwritten> => {
-		if (!current || current.deleted_flag) return { write: value };
-		if (current.value === value) return { done: { kind: 'unchanged', row: current } };
+		if (!current) return { write: value };
+		if (!current.deleted_flag && current.value === value) return { done: { kind: 'unchanged', row: current } };
 		return keepExplicit ? { done: { kind: 'kept', row: current } } : { write: value };
 	};
 	const first = await readOriginSetting(ctx, originHash, key);
@@ -415,10 +417,11 @@ export const ensureOriginSetting = async (
 		if ('done' in decided) return decided.done;
 	}
 	// A write is planned, or the row may verify against V's own key only (no card): open V.
-	return withVenue(ctx, originHash, (venue) =>
-		venue
-			? settleSetting(ctx, venue, originHash, key, { signer: 'venue', prover: 'venue', deleted: false }, plan, first.kind === 'unverified' ? undefined : first)
-			: Promise.resolve({ kind: 'no_venue_keys' as const }));
+	return withVenue(ctx, originHash, async (venue): Promise<EnsureOriginSetting> => {
+		if (venue) return settleSetting(ctx, venue, originHash, key, { signer: 'venue', prover: 'venue', deleted: false }, plan, first.kind === 'unverified' ? undefined : first);
+		// Without V's key an unverified row stays unverified: that is the answer, not the missing keys.
+		return first.kind === 'unverified' ? { kind: 'unverified', detail: first } : { kind: 'no_venue_keys' };
+	});
 };
 
 export const removeOriginSetting = (

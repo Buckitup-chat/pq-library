@@ -785,9 +785,12 @@ const sameKey = (relation: Relation, a: Record<string, unknown>, b: Record<strin
  * One signed row written. A repeat of a write that was committed after all
  * (its answer lost) is refused as `exists` or `stale_timestamp`; the stored
  * row then carries our sign_hash, and that counts as written. A review insert
- * passes the origin gate before anything else, so its repeat is refused by
- * the gate instead (`token already used` for the nonce it spent, `nonce
- * required` without one): that too is checked against the stored row.
+ * is checked against the stored row on any refusal: it passes the origin gate
+ * before anything else, so its repeat is refused by the gate (`token already
+ * used` for the nonce it spent, `nonce required` without one) or in words we
+ * do not know. Its review_hash is the author's random id, so a stored review
+ * under it by this author is our insert, in any revision (another device may
+ * have edited it since), and counts as written.
  */
 const writeRow = async (
 	ctx: ReviewContext,
@@ -799,13 +802,13 @@ const writeRow = async (
 	const outcome = await tryIngest(ctx, [rowMutation(relation, row, type)], opts);
 	if (outcome.kind === 'written') return { kind: 'written' };
 	if (outcome.kind === 'unknown') return outcome;
-	const repeat =
-		outcome.rejection.kind === 'exists' ||
-		outcome.rejection.kind === 'stale_timestamp' ||
-		(relation === 'review' && type === 'insert' && inviteRefusalOf({ kind: 'rejected', rejection: outcome.rejection }) !== null);
-	if (!repeat) return outcome;
+	const reviewInsert = relation === 'review' && type === 'insert';
+	if (!reviewInsert && outcome.rejection.kind !== 'exists' && outcome.rejection.kind !== 'stale_timestamp') return outcome;
 	const stored = await readRows(ctx, relation, whereOf(relation, row));
-	if (stored.kind === 'rows' && stored.rows.some((r) => sameKey(relation, r, row) && r.sign_hash === row.sign_hash)) return { kind: 'written' };
+	// review_hash is the author's random id: a review under it by this author is our insert, edited since or not.
+	const committed = (r: Record<string, unknown>) =>
+		sameKey(relation, r, row) && (reviewInsert ? ownerOf(relation, r) === ownerOf(relation, row) : r.sign_hash === row.sign_hash);
+	if (stored.kind === 'rows' && stored.rows.some(committed)) return { kind: 'written' };
 	return outcome;
 };
 

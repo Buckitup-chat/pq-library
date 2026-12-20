@@ -14,14 +14,17 @@ dist-tag.
   the context. In a venue with `review_access = invite_only`,
   `writeContactsReview` and `publishContactsReview` take `{ nonce }`, the
   nonce of a review write token bound to the author, and send it with the
-  review insert only. A review insert refused by the origin gate is checked
-  against the stored row, so a resend after a lost answer or a failed list
-  step finishes. `inviteRefusalOf` and `INVITE_REFUSALS` classify the gate's
+  review insert only. A refused review insert is checked against the stored
+  review (one by the author under its review_hash, in any revision, counts
+  as written), so a resend after a lost answer or a failed list step
+  finishes. `inviteRefusalOf` and `INVITE_REFUSALS` classify the gate's
   refusals (`nonce_required`, `not_invited`, `nonce_rejected`).
 - `transport`: `ingest(mutations, sign, { nonce })` sends `auth.nonce` next
   to the key proof; `isWriteNonce` and `assertWriteNonce` check its format
-  (24 bytes, base64url without padding).
-- `origins`: `ensureOriginSetting` (a default that keeps an explicit value), `readOriginSetting`.
+  (24 bytes, base64url without padding). `ingestEach`,
+  `ingestEachResponse` and `publishUserCard` take `IngestEachOptions`,
+  which refuses a nonce at the type level.
+- `origins`: `ensureOriginSetting` (a default that keeps an explicit value or removal), `readOriginSetting`.
 - `content`: the `review_list_key` message part.
 - `rows` and `schema`: the `review` and `review_list` relations;
   `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).

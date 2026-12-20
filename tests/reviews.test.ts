@@ -550,6 +550,60 @@ describe('a review in an invite_only venue', () => {
 		expect(inviteRefusalOf(second.kind === 'incomplete' ? second.reason : null)).toBe('nonce_rejected');
 		expect(server.rows('review')).toHaveLength(1);
 	});
+
+	/** The context whose review inserts are answered with `error`, after committing them first when `commit`. */
+	const refusingInserts = (server: FakePqServer, ctx: ReviewContext, error: string, commit: boolean): ReviewContext => ({
+		...ctx,
+		transport: {
+			readShapeOnce: server.transport.readShapeOnce,
+			ingest: async (mutations, sign, opts) => {
+				const m = mutations[0] as { type: string; syncMetadata: { relation: string } };
+				if (m.syncMetadata.relation !== 'review' || m.type !== 'insert') return server.transport.ingest(mutations, sign, opts);
+				if (commit) expect((await server.transport.ingest(mutations, sign, opts)).kind).toBe('written');
+				return { kind: 'rejected', status: 400, rejection: { kind: 'rejected', error } };
+			},
+		},
+	});
+
+	it('counts a review insert refused in words it does not know as written when the stored review is ours', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		const result = await writeContactsReview(refusingInserts(server, ctx, 'some future refusal', true), { originHash, rating: 5, text: 'Committed' }, { nonce });
+		expect(result).toMatchObject({ kind: 'published' });
+		expect(server.rows('review')).toHaveLength(1);
+		expect(server.rows('review_list')).toHaveLength(1);
+	});
+
+	it('counts a resent review insert as written when the stored review is ours in a later revision, edited on another device', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		server.fault(isIngestOf('review'), 'after-commit');
+		const lost = await writeContactsReview(ctx, { originHash, rating: 5, text: 'Lost answer' }, { nonce });
+		if (lost.kind !== 'incomplete' || !lost.built) throw new Error(`expected an incomplete write, got ${JSON.stringify(lost)}`);
+		const edit = await buildReviewEdit(author, lost.built.review, newReviewListKey(), { rating: 2, text: 'Edited elsewhere', ownerTimestamp: ctx.now!() });
+		expect((await server.transport.ingest([edit.mutation], author.sign)).kind).toBe('written');
+		expect(server.tables.get('review')!.get(lost.built.review.review_hash)!.sign_hash).not.toBe(lost.built.review.sign_hash);
+
+		const resend = answered(server, ctx);
+		expect(await publishContactsReview(resend.ctx, lost.built, { nonce })).toMatchObject({ kind: 'published' });
+		expect(resend.answers[0]).toMatchObject(refusedWith('token already used'));
+		expect(server.tables.get('review')!.get(lost.built.review.review_hash)!.sign_hash).toBe(edit.review.sign_hash);
+	});
+
+	it('keeps a refusal of a review insert when no review is stored under its hash, or one by another author', async () => {
+		const { server, originHash, author, bob, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		const absent = await writeContactsReview(refusingInserts(server, ctx, 'some future refusal', false), { originHash, rating: 5, text: 'x' }, { nonce });
+		expect(absent).toMatchObject({ kind: 'incomplete', failed: 'review', reason: refusedWith('some future refusal') });
+		if (absent.kind !== 'incomplete' || !absent.built) throw new Error('expected the built rows');
+		expect(server.rows('review')).toHaveLength(0);
+
+		// Bob's review stored under the same review_hash: not ours.
+		const bobs = await buildContactsReview(bob, newReviewListKey(), { originHash, rating: 1, text: 'Bob', ownerTimestamp: ctx.now!() });
+		server.tables.get('review')!.set(absent.built.review.review_hash, { ...bobs.review, review_hash: absent.built.review.review_hash });
+		const other = await publishContactsReview(refusingInserts(server, ctx, 'some future refusal', false), absent.built, { nonce });
+		expect(other).toMatchObject({ kind: 'incomplete', failed: 'review', reason: refusedWith('some future refusal') });
+	});
 });
 
 describe('inviteRefusalOf', () => {

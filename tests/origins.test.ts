@@ -268,7 +268,7 @@ describe('venue updates and settings', () => {
 		expect(server.tables.get('origin_settings')!.get(`${originHash}|review_token_ttl_days`)).toMatchObject({ value: '30', deleted_flag: true });
 	});
 
-	it('ensureOriginSetting writes an absent or deleted setting as V, leaves an equal one, and keeps an explicit other value unless told not to', async () => {
+	it('ensureOriginSetting writes an absent setting as V, leaves an equal one, and keeps an explicit other value or a removal unless told not to', async () => {
 		const { server, vo, originHash } = await setup();
 		const venuePkey = String(server.tables.get('user_cards')!.get(originHash)!.sign_pkey);
 		const stored = () => server.tables.get('origin_settings')!.get(`${originHash}|review_access`);
@@ -288,8 +288,14 @@ describe('venue updates and settings', () => {
 
 		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only', { keepExplicit: false })).toMatchObject({ kind: 'written', row: { value: 'invite_only' } });
 		expect(await removeOriginSetting(vo, originHash, 'review_access', 'open')).toMatchObject({ kind: 'written', row: { deleted_flag: true } });
-		// A tombstone counts as absent, even with the value asked for.
-		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'open')).toMatchObject({ kind: 'written', row: { value: 'open', deleted_flag: false } });
+		// A removal is an explicit choice: the tombstone is kept, even with the value it carries, and nothing is written.
+		const beforeTombstone = server.ingestsOf('origin_settings').length;
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'open')).toEqual({ kind: 'kept', row: expect.objectContaining({ value: 'open', deleted_flag: true }) });
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toEqual({ kind: 'kept', row: expect.objectContaining({ value: 'open', deleted_flag: true }) });
+		expect(server.ingestsOf('origin_settings').length).toBe(beforeTombstone);
+		expect(stored()).toMatchObject({ value: 'open', deleted_flag: true });
+		// keepExplicit: false writes over it.
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'open', { keepExplicit: false })).toMatchObject({ kind: 'written', row: { value: 'open', deleted_flag: false } });
 		expect(stored()).toMatchObject({ value: 'open', deleted_flag: false });
 		expect(verifyRow('origin_settings', stored()!, venuePkey).status).toBe('ok');
 
@@ -321,12 +327,12 @@ describe('venue updates and settings', () => {
 		expect(await setOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
 		expect(await removeOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
 		const writes = server.ingestsOf('origin_settings').length;
-		expect(await ensureOriginSetting(racing('review_token_ttl_days', '14'), originHash, 'review_token_ttl_days', '14')).toMatchObject({ kind: 'unchanged', row: { value: '14' } });
+		expect(await ensureOriginSetting(racing('review_token_ttl_days', '14'), originHash, 'review_token_ttl_days', '14', { keepExplicit: false })).toMatchObject({ kind: 'unchanged', row: { value: '14' } });
 		// The other device's write and our refused one, nothing after.
 		expect(server.ingestsOf('origin_settings').length).toBe(writes + 2);
 	});
 
-	it('ensureOriginSetting needs V\'s keys only for a write: a device without them gets unchanged or kept, and no_venue_keys for a write', async () => {
+	it('ensureOriginSetting needs V\'s keys only for a write: a device without them gets unchanged or kept, no_venue_keys for a write, and unverified for a row that does not verify', async () => {
 		const { server, vo, originHash } = await setup();
 		expect(await setOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
 		/** VO on a device whose User Storage holds no venue keys. */
@@ -340,6 +346,14 @@ describe('venue updates and settings', () => {
 		expect(await ensureOriginSetting(device, originHash, 'review_access', 'open')).toMatchObject({ kind: 'kept', row: { value: 'invite_only' } });
 		expect(await ensureOriginSetting(device, originHash, 'review_access', 'open', { keepExplicit: false })).toEqual({ kind: 'no_venue_keys' });
 		expect(await ensureOriginSetting(device, originHash, 'review_token_ttl_days', '7')).toEqual({ kind: 'no_venue_keys' });
+		expect(server.ingestsOf('origin_settings').length).toBe(writes);
+
+		// A row that does not verify stays unverified without V's keys: that is the answer, not no_venue_keys.
+		const at = `${originHash}|review_access`;
+		const stranger = openIdentity(generateIdentityKeys());
+		server.tables.get('origin_settings')!.set(at, stranger.signRow('origin_settings', { ...server.tables.get('origin_settings')!.get(at)!, value: 'open', owner_timestamp: 1_999_999_999 }));
+		expect(await ensureOriginSetting(device, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'unverified' });
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'unverified' });
 		expect(server.ingestsOf('origin_settings').length).toBe(writes);
 	});
 

@@ -5,7 +5,9 @@
 import { describe, it, expect } from 'vitest';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
-import { createTransport, checkResults, freshWhere, isWriteNonce, TransportError } from '@buckitup/pq-client/transport';
+import { createTransport, checkResults, freshWhere, isWriteNonce, TransportError, type IngestOptions, type Mutation, type Signer, type Transport } from '@buckitup/pq-client/transport';
+import { publishUserCard, type IdentityHandle } from '@buckitup/pq-client/identity';
+import type { UserCardRow } from '@buckitup/pq-client/types';
 import { writeNonce } from './helpers/fakePqServer';
 
 const keys = ml_dsa87.keygen(randomBytes(32));
@@ -169,5 +171,24 @@ describe('@buckitup/pq-client transport', () => {
 			expect(left).toBe(right);
 			expect(Number(left)).toBeLessThan(2 ** 31);
 		}
+	});
+});
+
+describe('ingest_each options', () => {
+	it('carry no nonce: an IngestOptions value or a literal with one does not type-check (checked by npm run typecheck)', () => {
+		// Never called: the @ts-expect-error lines fail the typecheck if the types accept a nonce.
+		const typed = (t: Transport, mutations: Mutation[], sign: Signer, opts: IngestOptions, identity: IdentityHandle, card: UserCardRow) => {
+			// @ts-expect-error /ingest_each would drop the nonce
+			void t.ingestEach(mutations, sign, opts);
+			// @ts-expect-error /ingest_each would drop the nonce
+			void t.ingestEachResponse(mutations, sign, opts);
+			// @ts-expect-error /ingest_each would drop the nonce
+			void t.ingestEach(mutations, sign, { nonce: 'x' });
+			// @ts-expect-error publishUserCard writes through /ingest_each
+			void publishUserCard(t, identity, card, opts);
+			void t.ingestEach(mutations, sign, { timeoutMs: 1 });
+			void t.ingest(mutations, sign, opts);
+		};
+		expect(typed).toBeTypeOf('function');
 	});
 });
