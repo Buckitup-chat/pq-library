@@ -4,6 +4,17 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [1.8.0] - 2026-12-20
+
+### Added
+
+- `reviews`: contacts-only reviews: write, edit, delete, the review list
+  key in User Storage, its delivery and rotation, reading a contact's
+  reviews. See [Reviews](docs/reviews.md).
+- `content`: the `review_list_key` message part.
+- `rows` and `schema`: the `review` and `review_list` relations;
+  `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).
+
 ## [1.7.0] - 2026-12-19
 
 ### Added

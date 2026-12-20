@@ -51,6 +51,7 @@ and touches no browser storage.
 | `origins` | venue creation, resume and update, `origin_settings` |
 | `personas` | identities an account derives from its own keys and an index: v2 with a seed of their own, v1 for existing personas |
 | `messaging` | two-party messaging on top of `dialogs`: identities kept in a passkey vault, verified cards, a live chat, a venue's inbox of guests, the owner's venues; sessions are observable stores for any UI |
+| `reviews` | contacts-only reviews: the author's review and list rows, edit and delete, the review list key in User Storage, its delivery and rotation, reading a contact's reviews verified and grouped by place |
 | `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest |
 
 Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,

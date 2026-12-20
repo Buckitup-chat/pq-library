@@ -28,8 +28,10 @@ export const findChatRepo = () => {
 	return null;
 };
 
-// The relations this client signs or verifies. Backend-only schemas (reviews,
-// upload bookkeeping) are deliberately absent.
+// The relations this client signs or verifies. Backend-only schemas (the
+// moderation pipeline's candidates, rights and public passwords, write tokens,
+// upload bookkeeping) are deliberately absent; `review` and `review_list` are
+// here for the contacts-only reviews of src/reviews.ts.
 const SCHEMA_FILES = [
 	'user_card.ex',
 	'user_storage.ex',
@@ -43,6 +45,8 @@ const SCHEMA_FILES = [
 	'vouch_token.ex',
 	'origin.ex',
 	'origin_setting.ex',
+	'review.ex',
+	'review_list.ex',
 ];
 
 const TYPE_MAP = {
@@ -63,7 +67,7 @@ const mapType = (ectoType, field, file) => {
 	throw new Error(`${file}: cannot map Ecto type ${ectoType} of field ${field}`);
 };
 
-const parseSchema = (source, file) => {
+export const parseSchema = (source, file) => {
 	const table = source.match(/^\s*schema "([\w]+)" do/m)?.[1];
 	if (!table) throw new Error(`${file}: no schema block found`);
 
@@ -87,6 +91,21 @@ const parseSchema = (source, file) => {
 		for (const name of drop[1].split(',')) dropped.add(name.trim().replace(/^:/, ''));
 	}
 
+	// Integrity.drop_unless_true([...]) leaves a boolean out of the payload
+	// unless it is true: a column added to a table that already holds signed
+	// rows, which were signed without it and keep verifying.
+	const whenTrue = [];
+	const unlessTrue = source.match(/drop_unless_true\(\[([^\]]+)\]\)/);
+	if (unlessTrue) {
+		for (const name of unlessTrue[1].split(',')) {
+			const field = name.trim().replace(/^:/, '');
+			if (fields.find(([f]) => f === field)?.[1] !== 'bool') {
+				throw new Error(`${file}: drop_unless_true names ${field}, which is not a boolean column`);
+			}
+			whenTrue.push(field);
+		}
+	}
+
 	const enums = {};
 	for (const m of source.matchAll(/field\(:(\w+),\s*Ecto\.Enum,\s*values:\s*\[([^\]]*)\]/g)) {
 		enums[m[1]] = m[2].split(',').map((v) => v.trim().replace(/^:/, ''));
@@ -94,7 +113,7 @@ const parseSchema = (source, file) => {
 
 	const signHashType = source.match(/field\(:sign_hash,\s*([\w.]+)/)?.[1] ?? null;
 
-	return { table, fields: fields.filter(([name]) => !dropped.has(name)), enums, signHashType };
+	return { table, fields: fields.filter(([name]) => !dropped.has(name)), whenTrue, enums, signHashType };
 };
 
 const resolveSignHashPrefix = (chatRepo, typeModule, file) => {
@@ -143,6 +162,13 @@ export const generateSchema = (chatRepo) => {
 		lines.push(`\t${table}: {`);
 		for (const [name, values] of entries) lines.push(`\t\t${name}: [${values.map((v) => `'${v}'`).join(', ')}],`);
 		lines.push('\t},');
+	}
+	lines.push('};');
+	lines.push('');
+	lines.push('/** Boolean columns signed only when true: false or absent, the payload leaves them out. */');
+	lines.push('export const SIGNED_WHEN_TRUE: Record<string, readonly string[]> = {');
+	for (const { table, whenTrue } of relations) {
+		if (whenTrue.length) lines.push(`\t${table}: [${whenTrue.map((f) => `'${f}'`).join(', ')}],`);
 	}
 	lines.push('};');
 	lines.push('');

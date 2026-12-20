@@ -124,6 +124,41 @@ export interface OriginSettingRow {
 	[key: string]: unknown;
 }
 
+// chat: lib/chat/data/schemas/review.ex. content_b64 is the content JSON
+// sealed under the review's own key; contacts_only_flag is set at insert and
+// never changes, and is signed only when true.
+export interface ReviewRow {
+	review_hash: string;
+	origin_hash: string;
+	author_hash: string;
+	content_b64: string | null;
+	contacts_only_flag: boolean;
+	deleted_flag: boolean;
+	parent_sign_hash: string | null;
+	owner_timestamp: number;
+	sign_b64: string | null;
+	sign_hash: string | null;
+	[key: string]: unknown;
+}
+
+// chat: lib/chat/data/schemas/review_list.ex. One row per review of its
+// author: password_b64 is the review's key sealed under the author's review
+// list key. The three proof hashes are null for a contacts-only review.
+export interface ReviewListRow {
+	user_hash: string;
+	review_hash: string;
+	origin_hash: string;
+	password_b64: string | null;
+	review_password_sign_hash: string | null;
+	post_right_sign_hash: string | null;
+	revoke_right_sign_hash: string | null;
+	deleted_flag: boolean;
+	owner_timestamp: number;
+	sign_b64: string | null;
+	sign_hash: string | null;
+	[key: string]: unknown;
+}
+
 /** Per-row outcome of POST /ingest_each. */
 export interface IngestRowResult {
 	index: number;

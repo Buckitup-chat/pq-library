@@ -1,0 +1,424 @@
+import { describe, it, expect } from 'vitest';
+import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckitup/pq-client/identity';
+import { createUserStorage } from '@buckitup/pq-client/storage';
+import { createOrigin } from '@buckitup/pq-client/origins';
+import { canonicalPayload, rowMutation, rowSignableFields, toBase64, toBase64Unpadded, verifyRow } from '@buckitup/pq-client/rows';
+import { decodeContent, encodeContent, previewText, quoteSnapshot } from '@buckitup/pq-client/content';
+import type { UserCardRow } from '@buckitup/pq-client/types';
+import { sendMessage } from '@buckitup/pq-client/dialogSend';
+import {
+	REVIEW_LIST_KEY_SLOT,
+	ReviewContentError,
+	buildContactsReview,
+	buildReviewContent,
+	buildReviewEdit,
+	deleteReview,
+	editReview,
+	groupReviewsByPlace,
+	latestReviewListKey,
+	loadReviewListKey,
+	newReviewListKey,
+	openContactReviews,
+	parseReviewContent,
+	readContactReviews,
+	readReviewListKey,
+	reviewListKeyContent,
+	rotateReviewListKey,
+	sendReviewListKey,
+	writeContactsReview,
+	type OpenedReview,
+	type ReviewContext,
+	type ReviewListRow,
+	type ReviewRow,
+} from '@buckitup/pq-client/reviews';
+import { createFakePqServer, type FakePqServer } from './helpers/fakePqServer';
+import { framed } from './helpers/signedFixtures';
+
+const PLACE = { googlePlaceId: 'ChIJ_example', appPlaceId: 'p_1', name: 'Cafe', address: 'Main St 1' };
+
+const userOn = async (server: FakePqServer, name: string): Promise<IdentityHandle> => {
+	const identity = openIdentity(generateIdentityKeys());
+	expect((await server.transport.ingest([rowMutation('user_cards', identity.userCard({ name, ownerTimestamp: 1 }))], identity.sign)).kind).toBe('written');
+	return identity;
+};
+
+const cardOf = (identity: IdentityHandle) => identity.userCard({ name: 'x', ownerTimestamp: 1 }) as unknown as UserCardRow;
+
+/** A server with an origin, its author and two contacts; the clock ticks a second per call. */
+const setup = async () => {
+	const server = createFakePqServer();
+	const owner = await userOn(server, 'Owner');
+	const created = await createOrigin({ transport: server.transport, owner, storage: createUserStorage({ transport: server.transport, owner }) }, { name: 'Cafe' });
+	if (created.kind !== 'created') throw new Error(`origin: ${JSON.stringify(created)}`);
+	const author = await userOn(server, 'Author');
+	const bob = await userOn(server, 'Bob');
+	const carol = await userOn(server, 'Carol');
+	let clock = 1_800_000_000;
+	const ctxOf = (identity: IdentityHandle): ReviewContext => ({
+		transport: server.transport,
+		identity,
+		storage: createUserStorage({ transport: server.transport, owner: identity }),
+		now: () => ++clock,
+	});
+	return { server, originHash: created.originHash, author, bob, carol, ctx: ctxOf(author), ctxOf };
+};
+
+const written = async (ctx: ReviewContext, input: Parameters<typeof writeContactsReview>[1]) => {
+	const result = await writeContactsReview(ctx, input);
+	if (result.kind !== 'published') throw new Error(`write: ${JSON.stringify(result)}`);
+	return result;
+};
+
+const contactReads = async (ctx: ReviewContext, authorHash: string, listKey: Uint8Array, card?: UserCardRow) => {
+	const read = await readContactReviews(ctx, authorHash, listKey, { card });
+	if (read.kind !== 'read') throw new Error(`read: ${JSON.stringify(read)}`);
+	return read;
+};
+
+describe('review content', () => {
+	it('round-trips rating, text and place; a rating-only review carries 20..200 random bytes of padding', () => {
+		expect(parseReviewContent(buildReviewContent({ rating: 4, text: 'Good coffee', place: PLACE }))).toEqual({ rating: 4, text: 'Good coffee', place: PLACE });
+		expect(JSON.parse(buildReviewContent({ rating: 5, text: 'ok' }))).toEqual([5, '', 'ok']);
+		for (let i = 0; i < 20; i++) {
+			const [rating, padding, text] = JSON.parse(buildReviewContent({ rating: 3, text: '' }));
+			expect([rating, text]).toEqual([3, '']);
+			// base64url without padding of 20..200 bytes: 27..267 characters
+			expect(padding).toMatch(/^[A-Za-z0-9_-]{27,267}$/);
+		}
+	});
+
+	it('ignores elements past the ones it knows, and a fourth element that is not a place', () => {
+		const place = ['', 'p_1', 'Cafe', 'Main St 1', 'future'];
+		expect(parseReviewContent(JSON.stringify([2, '', 'meh', { place, other: 1 }, 'x', { y: 2 }]))).toEqual({
+			rating: 2,
+			text: 'meh',
+			place: { googlePlaceId: '', appPlaceId: 'p_1', name: 'Cafe', address: 'Main St 1' },
+		});
+		expect(parseReviewContent(JSON.stringify([2, '', 'meh', { tag: 'x' }])).place).toBeNull();
+		expect(parseReviewContent(JSON.stringify([2, '', 'meh', { place: ['only', 'three', 'items'] }])).place).toBeNull();
+	});
+
+	it('refuses a rating outside 1..5 or not an integer, and what is not a review', () => {
+		for (const rating of [0, 6, 2.5, '3', null]) {
+			expect(() => parseReviewContent(JSON.stringify([rating, '', 'x']))).toThrow(ReviewContentError);
+			expect(() => buildReviewContent({ rating: rating as number, text: 'x' })).toThrow(TypeError);
+		}
+		for (const json of ['{', '{"a":1}', '[5, ""]', '[5, "", 7]']) expect(() => parseReviewContent(json)).toThrow(ReviewContentError);
+	});
+});
+
+describe('review_list_key message part', () => {
+	it('is {"review_list_key": [key, base64 unpadded]}, decodes back, and previews as a label, never the key', () => {
+		const key = newReviewListKey();
+		const parts = reviewListKeyContent(key);
+		const json = encodeContent(parts);
+		expect(JSON.parse(json)).toEqual({ review_list_key: [toBase64Unpadded(key)] });
+		expect(decodeContent(json)).toEqual(parts);
+		expect(previewText(parts)).toBe('🔑 reviews shared with you');
+		expect(JSON.stringify(quoteSnapshot(parts))).not.toContain(toBase64Unpadded(key));
+		expect(decodeContent(JSON.stringify({ review_list_key: ['short'] }))[0]).toMatchObject({ kind: 'unknown', type: 'review_list_key' });
+		// a padded key as another client may send it is read, and extra elements are kept
+		expect(decodeContent(JSON.stringify({ review_list_key: [toBase64(key), 'ext'] }))[0]).toMatchObject({ kind: 'review_list_key', keyB64: toBase64(key) });
+	});
+
+	it('the latest key a contact sent wins, by time then message id; other senders and deleted messages do not count', () => {
+		const [k1, k2, k3] = [newReviewListKey(), newReviewListKey(), newReviewListKey()];
+		const msg = (id: string, at: number, key: Uint8Array, extra: object = {}) =>
+			({ id, senderHash: 'A', at, parts: reviewListKeyContent(key), deleted: false, status: 'ok', ...extra });
+		const messages = [msg('2', 2000, k2), msg('1', 1000, k1), msg('3', 3000, k3, { senderHash: 'B' }), msg('4', 4000, k3, { deleted: true })];
+		expect(latestReviewListKey(messages, 'A')).toEqual(k2);
+		expect(latestReviewListKey([msg('a', 1000, k1), msg('b', 1000, k2)], 'A')).toEqual(k2);
+		expect(latestReviewListKey([], 'A')).toBeNull();
+	});
+});
+
+describe('contacts_only_flag in the canonical payload', () => {
+	// chat: test/chat/data/review_contacts_only_test.exs, "signed payload"
+	const row = (flag?: unknown): Record<string, unknown> => ({
+		review_hash: 'rv_' + 'c'.repeat(128),
+		origin_hash: 'u_' + 'b'.repeat(128),
+		author_hash: 'u_' + 'a'.repeat(128),
+		content_b64: 'Y3Q=',
+		deleted_flag: false,
+		parent_sign_hash: null,
+		owner_timestamp: 1,
+		...(flag === undefined ? {} : { contacts_only_flag: flag }),
+	});
+	const without = framed('u_' + 'a'.repeat(128), 'Y3Q=', 'false', 'u_' + 'b'.repeat(128), '1', 'null', 'rv_' + 'c'.repeat(128));
+	const withFlag = framed('u_' + 'a'.repeat(128), 'true', 'Y3Q=', 'false', 'u_' + 'b'.repeat(128), '1', 'null', 'rv_' + 'c'.repeat(128));
+
+	it('is left out when false or absent, and signed as "true" when set, as the server frames it', () => {
+		for (const flag of [false, 'f', 0, undefined, null]) expect(Array.from(canonicalPayload(rowSignableFields('review', row(flag))))).toEqual(without);
+		for (const flag of [true, 't', 1]) expect(Array.from(canonicalPayload(rowSignableFields('review', row(flag))))).toEqual(withFlag);
+	});
+
+	it('a row signed without the flag still verifies when served with contacts_only_flag "f"', () => {
+		const author = openIdentity(generateIdentityKeys());
+		const signed = author.signRow('review', row());
+		expect(verifyRow('review', { ...signed, contacts_only_flag: 'f' }, author.signPkey).status).toBe('ok');
+		expect(verifyRow('review', { ...signed, contacts_only_flag: 't' }, author.signPkey).status).toBe('invalid');
+		expect(rowMutation('review', signed)).not.toHaveProperty('modified.contacts_only_flag');
+	});
+});
+
+describe('contacts-only reviews over the server', () => {
+	it('write → key delivery → read: the contact reads rating, text and place; the rows carry the flag and no proofs', async () => {
+		const { server, originHash, author, bob, ctx, ctxOf } = await setup();
+		const first = await written(ctx, { originHash, rating: 5, text: 'Great', place: PLACE });
+		expect(first.listKeyCreated).toBe(true);
+		const stored = await loadReviewListKey(ctx.storage);
+		if (stored.kind !== 'found') throw new Error('no key stored');
+		expect((await written(ctx, { originHash, rating: 2, text: '' })).listKeyCreated).toBe(false);
+
+		const review = server.tables.get('review')!.get(first.review.review_hash)!;
+		expect(review).toMatchObject({ author_hash: author.userHash, origin_hash: originHash, contacts_only_flag: true, parent_sign_hash: null });
+		expect(String(review.sign_hash)).toMatch(/^rvs_[0-9a-f]{128}$/);
+		const list = server.tables.get('review_list')!.get(`${author.userHash}|${first.review.review_hash}`)!;
+		expect(list).toMatchObject({ origin_hash: originHash, review_password_sign_hash: null, post_right_sign_hash: null, revoke_right_sign_hash: null });
+		expect(String(list.sign_hash)).toMatch(/^rvls_[0-9a-f]{128}$/);
+
+		expect(await sendReviewListKey(ctx, stored.keys.key, [bob.userHash])).toEqual({ sent: [bob.userHash], failed: [] });
+		// A newer message without a key does not hide the key.
+		const chat = await sendMessage({ transport: server.transport, identity: author, peerHash: bob.userHash, peerCard: cardOf(bob), parts: [{ kind: 'text', text: 'hi' }], now: ctx.now });
+		expect(chat.kind).toBe('sent');
+		const bobCtx = ctxOf(bob);
+		const key = await readReviewListKey(bobCtx, author.userHash);
+		if (key.kind !== 'found') throw new Error(`key: ${JSON.stringify(key)}`);
+		expect(key.key).toEqual(stored.keys.key);
+		expect(key.card.user_hash).toBe(author.userHash);
+
+		// The verified card the key read returned spares reading it again.
+		const read = await contactReads(bobCtx, author.userHash, key.key, key.card);
+		expect(read.rejected).toEqual([]);
+		expect(read.reviews).toHaveLength(2);
+		expect(read.reviews.find((r) => r.reviewHash === first.review.review_hash)).toEqual({
+			reviewHash: first.review.review_hash,
+			originHash,
+			authorHash: author.userHash,
+			rating: 5,
+			text: 'Great',
+			place: PLACE,
+			contactsOnly: true,
+			ownerTimestamp: first.review.owner_timestamp,
+			edited: false,
+			signHash: first.review.sign_hash,
+		});
+		expect(read.reviews.map((r) => r.rating)).toEqual([2, 5]); // newest first
+
+		// Someone without the list key (the origin included) opens nothing.
+		const other = await contactReads(bobCtx, author.userHash, newReviewListKey());
+		expect(other.reviews).toEqual([]);
+		expect(other.rejected.map((r) => r.reason)).toEqual(['undecryptable', 'undecryptable']);
+	});
+
+	it('an edit chains on the tip: same key, parent_sign_hash = the old sign_hash, newer timestamp', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const first = await written(ctx, { originHash, rating: 3, text: 'Fine' });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+
+		const edited = await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Better now', place: PLACE });
+		if (edited.kind !== 'written') throw new Error(`edit: ${JSON.stringify(edited)}`);
+		const tip = server.tables.get('review')!.get(first.review.review_hash)!;
+		expect(tip.parent_sign_hash).toBe(first.review.sign_hash);
+		expect(tip.sign_hash).toBe(edited.review.sign_hash);
+		expect(Number(tip.owner_timestamp)).toBeGreaterThan(first.review.owner_timestamp);
+		expect(tip.contacts_only_flag).toBe(true);
+
+		const again = await editReview(ctx, first.review.review_hash, { rating: 1, text: 'Worse' });
+		if (again.kind !== 'written') throw new Error('second edit');
+		expect(again.review.parent_sign_hash).toBe(edited.review.sign_hash);
+
+		const read = await contactReads(ctx, author.userHash, loaded.keys.key);
+		expect(read.reviews).toMatchObject([{ rating: 1, text: 'Worse', place: null, edited: true, signHash: again.review.sign_hash }]);
+
+		// A revision built on a replaced tip is refused by the server (any key: the chain is checked first),
+		// and the builder refuses a timestamp that is not newer.
+		const stale = await buildReviewEdit(author, edited.review, newReviewListKey(), { rating: 2, text: 'x', ownerTimestamp: 1_900_000_000 });
+		const refused = await server.transport.ingest([stale.mutation], author.sign);
+		expect(refused).toMatchObject({ kind: 'rejected' });
+		await expect(buildReviewEdit(author, again.review, newReviewListKey(), { rating: 2, text: 'x', ownerTimestamp: again.review.owner_timestamp })).rejects.toThrow(TypeError);
+	});
+
+	it('a deleted review is hidden from the contact; the list row is marked deleted; deleting again writes nothing', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const kept = await written(ctx, { originHash, rating: 4, text: 'Keep' });
+		const gone = await written(ctx, { originHash, rating: 1, text: 'Remove' });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+
+		const deleted = await deleteReview(ctx, gone.review.review_hash);
+		expect(deleted).toMatchObject({ kind: 'deleted', review: { deleted_flag: true, parent_sign_hash: gone.review.sign_hash }, list: { deleted_flag: true } });
+		expect(server.tables.get('review')!.get(gone.review.review_hash)!.deleted_flag).toBe(true);
+		expect(server.tables.get('review_list')!.get(`${author.userHash}|${gone.review.review_hash}`)!.deleted_flag).toBe(true);
+
+		const read = await contactReads(ctx, author.userHash, loaded.keys.key);
+		expect(read.reviews.map((r) => r.reviewHash)).toEqual([kept.review.review_hash]);
+		// The deleted review stays hidden even when its list row is still served live.
+		const liveList = { ...gone.list };
+		const reviewRows = [...server.tables.get('review')!.values()];
+		const opened = await openContactReviews({ card: cardOf(author), listRows: [kept.list, liveList], reviewRows, listKey: loaded.keys.key });
+		expect(opened.reviews.map((r) => r.reviewHash)).toEqual([kept.review.review_hash]);
+
+		const writes = server.requests.filter((r) => r.path === '/ingest').length;
+		expect(await deleteReview(ctx, gone.review.review_hash)).toEqual({ kind: 'deleted', review: null, list: null });
+		expect(server.requests.filter((r) => r.path === '/ingest').length).toBe(writes);
+		expect(await editReview(ctx, gone.review.review_hash, { rating: 5, text: 'back' })).toEqual({ kind: 'deleted' });
+	});
+
+	it('rotation: the old key opens no list row, the new one opens all; only the remaining contacts get it', async () => {
+		const { originHash, author, bob, carol, ctx, ctxOf } = await setup();
+		await written(ctx, { originHash, rating: 5, text: 'One' });
+		await written(ctx, { originHash, rating: 4, text: 'Two' });
+		const before = await loadReviewListKey(ctx.storage);
+		if (before.kind !== 'found') throw new Error('no key');
+		const oldKey = before.keys.key;
+		expect((await sendReviewListKey(ctx, oldKey, [bob.userHash, carol.userHash])).sent).toHaveLength(2);
+
+		const rotated = await rotateReviewListKey(ctx, [bob.userHash]);
+		if (rotated.kind !== 'rotated') throw new Error(`rotate: ${JSON.stringify(rotated)}`);
+		expect(rotated.rows).toHaveLength(2);
+		expect(rotated.skipped).toEqual([]);
+		expect(rotated.delivery).toEqual({ sent: [bob.userHash], failed: [] });
+		expect(rotated.key).not.toEqual(oldKey);
+		const after = await loadReviewListKey(ctx.storage);
+		expect(after.kind === 'found' && after.keys).toMatchObject({ key: rotated.key, previous: null });
+
+		const stale = await contactReads(ctxOf(carol), author.userHash, oldKey);
+		expect(stale.reviews).toEqual([]);
+		expect(stale.rejected.map((r) => r.reason)).toEqual(['undecryptable', 'undecryptable']);
+
+		const bobKey = await readReviewListKey(ctxOf(bob), author.userHash);
+		expect(bobKey.kind === 'found' && bobKey.key).toEqual(rotated.key);
+		const carolKey = await readReviewListKey(ctxOf(carol), author.userHash);
+		expect(carolKey.kind === 'found' && carolKey.key).toEqual(oldKey);
+		const fresh = await contactReads(ctxOf(bob), author.userHash, rotated.key);
+		expect(fresh.reviews.map((r) => r.text).sort()).toEqual(['One', 'Two']);
+
+		// Edits keep working under the new key.
+		expect((await editReview(ctx, fresh.reviews[0].reviewHash, { rating: 3, text: 'Edited' })).kind).toBe('written');
+	});
+
+	it('rotation leaves a list row that does not verify as it is and reports it in skipped', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const kept = await written(ctx, { originHash, rating: 5, text: 'One' });
+		const tampered = await written(ctx, { originHash, rating: 4, text: 'Two' });
+		const lists = server.tables.get('review_list')!;
+		const at = `${author.userHash}|${tampered.review.review_hash}`;
+		lists.set(at, { ...lists.get(at)!, owner_timestamp: Number(lists.get(at)!.owner_timestamp) + 1 });
+
+		const rotated = await rotateReviewListKey(ctx, []);
+		if (rotated.kind !== 'rotated') throw new Error(`rotate: ${JSON.stringify(rotated)}`);
+		expect(rotated.rows.map((r) => r.review_hash)).toEqual([kept.review.review_hash]);
+		expect(rotated.skipped).toEqual([{ reviewHash: tampered.review.review_hash, reason: 'unverified' }]);
+	});
+
+	it('an unfinished rotation resumes with its stored key, re-sealing what is left', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		await written(ctx, { originHash, rating: 5, text: 'One' });
+		const failing: ReviewContext = {
+			...ctx,
+			transport: {
+				readShapeOnce: server.transport.readShapeOnce,
+				ingest: async (mutations, sign, opts) => {
+					if (JSON.stringify(mutations).includes('"relation":"review_list"')) throw new TypeError('Failed to fetch');
+					return server.transport.ingest(mutations, sign, opts);
+				},
+			},
+		};
+		expect(await rotateReviewListKey(failing, [])).toMatchObject({ kind: 'incomplete', completed: ['key'], failed: 'rows', reason: { kind: 'unknown' } });
+		const midway = await loadReviewListKey(ctx.storage);
+		if (midway.kind !== 'found' || !midway.keys.previous) throw new Error('expected an unfinished rotation');
+		const resumed = await rotateReviewListKey(ctx, []);
+		expect(resumed).toMatchObject({ kind: 'rotated', key: midway.keys.key });
+		const read = await contactReads(ctx, author.userHash, midway.keys.key);
+		expect(read.reviews.map((r) => r.text)).toEqual(['One']);
+	});
+
+	it('does not replace a review list key slot it cannot read as a key', async () => {
+		const { originHash, ctx } = await setup();
+		expect((await ctx.storage.updateSlot(REVIEW_LIST_KEY_SLOT, () => ({ key_b64: 'not a key' }))).kind).toBe('written');
+		expect(await writeContactsReview(ctx, { originHash, rating: 5, text: 'x' })).toMatchObject({ kind: 'incomplete', failed: 'key', reason: { kind: 'malformed' } });
+		expect(await loadReviewListKey(ctx.storage)).toMatchObject({ kind: 'malformed' });
+	});
+});
+
+describe('forged and misbound rows', () => {
+	const fixture = async () => {
+		const author = openIdentity(generateIdentityKeys());
+		const mallory = openIdentity(generateIdentityKeys());
+		const listKey = newReviewListKey();
+		const originHash = openIdentity(generateIdentityKeys()).userHash;
+		const built = await buildContactsReview(author, listKey, { originHash, rating: 5, text: 'Real', ownerTimestamp: 100 });
+		return { author, mallory, listKey, originHash, built };
+	};
+	const open = (author: IdentityHandle, listKey: Uint8Array, listRows: Record<string, unknown>[], reviewRows: Record<string, unknown>[]) =>
+		openContactReviews({ card: cardOf(author), listRows, reviewRows, listKey });
+
+	it('reads the honest pair', async () => {
+		const { author, listKey, built } = await fixture();
+		const opened = await open(author, listKey, [built.list], [built.review]);
+		expect(opened).toMatchObject({ reviews: [{ text: 'Real', authorHash: author.userHash }], rejected: [] });
+	});
+
+	it('rejects rows not signed by the author, tampered rows, and rows of another user', async () => {
+		const { author, mallory, listKey, built } = await fixture();
+		const forgedList = mallory.signRow('review_list', { ...built.list });
+		const forgedReview = await buildReviewEdit(author, built.review, built.reviewKey, { rating: 1, text: 'x', ownerTimestamp: 200 });
+		const signedByMallory = mallory.signRow('review', { ...forgedReview.review });
+		expect((await open(author, listKey, [forgedList], [built.review])).rejected).toEqual([
+			{ relation: 'review_list', reviewHash: built.review.review_hash, reason: 'bad_signature' },
+		]);
+		const tampered = await open(author, listKey, [built.list], [{ ...built.review, owner_timestamp: 999 }]);
+		expect(tampered).toEqual({ reviews: [], rejected: [{ relation: 'review', reviewHash: built.review.review_hash, reason: 'bad_signature' }] });
+		const malloryTip = await open(author, listKey, [built.list], [built.review, signedByMallory]);
+		expect(malloryTip.reviews).toMatchObject([{ text: 'Real' }]);
+		expect(malloryTip.rejected.map((r) => r.reason)).toEqual(['bad_signature']);
+
+		const mallorysOwn = await buildContactsReview(mallory, listKey, { originHash: built.review.origin_hash, rating: 1, text: 'Fake', ownerTimestamp: 100 });
+		const misattributed = await open(author, listKey, [built.list, mallorysOwn.list], [built.review, mallorysOwn.review]);
+		expect(misattributed.reviews.map((r) => r.text)).toEqual(['Real']);
+		expect(misattributed.rejected).toEqual([{ relation: 'review_list', reviewHash: mallorysOwn.review.review_hash, reason: 'wrong_author' }]);
+	});
+
+	it('rejects a review of another author under the author\'s list row, and one at another origin than the list row names', async () => {
+		const { author, mallory, listKey, originHash, built } = await fixture();
+		const swapped = mallory.signRow('review', { ...built.review, author_hash: mallory.userHash }) as unknown as ReviewRow;
+		expect((await open(author, listKey, [built.list], [swapped])).rejected).toEqual([
+			{ relation: 'review', reviewHash: built.review.review_hash, reason: 'wrong_author' },
+		]);
+		const elsewhere = openIdentity(generateIdentityKeys()).userHash;
+		expect(elsewhere).not.toBe(originHash);
+		const movedList = author.signRow('review_list', { ...built.list, origin_hash: elsewhere }) as unknown as ReviewListRow;
+		expect(await open(author, listKey, [movedList], [built.review])).toEqual({
+			reviews: [],
+			rejected: [{ relation: 'review', reviewHash: built.review.review_hash, reason: 'wrong_origin' }],
+		});
+	});
+
+	it('refuses a card that does not verify', async () => {
+		const { author, listKey, built } = await fixture();
+		await expect(openContactReviews({ card: { ...cardOf(author), name: 'Changed' }, listRows: [built.list], reviewRows: [built.review], listKey })).rejects.toThrow(TypeError);
+	});
+});
+
+describe('groupReviewsByPlace', () => {
+	it('groups by Google place id, else the app place id, else the origin', () => {
+		const review = (reviewHash: string, originHash: string, place: OpenedReview['place']): OpenedReview => ({
+			reviewHash, originHash, authorHash: 'u_a', rating: 5, text: '', place, contactsOnly: true, ownerTimestamp: 1, edited: false, signHash: 's',
+		});
+		const groups = groupReviewsByPlace([
+			review('r1', 'o1', { googlePlaceId: 'G1', appPlaceId: 'p_1', name: 'A', address: '' }),
+			review('r2', 'o2', { googlePlaceId: 'G1', appPlaceId: 'p_9', name: 'A', address: '' }),
+			review('r3', 'o1', { googlePlaceId: '', appPlaceId: 'p_1', name: 'A', address: '' }),
+			review('r4', 'o1', null),
+			review('r5', 'o3', null),
+		]);
+		expect([...groups].map(([key, rs]) => [key, rs.map((r) => r.reviewHash)])).toEqual([
+			['G1', ['r1', 'r2']],
+			['p_1', ['r3']],
+			['o1', ['r4']],
+			['o3', ['r5']],
+		]);
+	});
+});
