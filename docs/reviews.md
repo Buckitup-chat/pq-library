@@ -57,7 +57,7 @@ The calls over a transport take a `ReviewContext`:
 | `identity` | the author, or the reader |
 | `storage` | the identity's own User Storage (the review list key) |
 | `sessions?` | read sessions of the identity, reopened on `read_session_required` |
-| `cards?` | a `CardCache` (`createCardCache`, or messaging's `cards`) for every card read; without it each call reads the card from the server |
+| `cards?` | a `CardCache` (`createCardCache`, or messaging's `cards`) for reading contacts' cards, through the cache's own transport; without it each call reads the card from the server. Sending the key always reads fresh, so a deleted account gets none |
 | `now?`, `maxAttempts?` | the clock in seconds; retries of a stale write and rotation passes (3) |
 
 The reading calls (`readReviewListKey`, `readContactReviews`) need only
@@ -140,8 +140,9 @@ for each origin the list names, and opens them with `openContactReviews`:
 
 The reads that depend only on the contact's hash go out together: the card
 and `dialog_keys` in `readReviewListKey` (`dialog_messages` only once the row
-opened a key); the card and `review_list` in `readContactReviews`. When several fail, the one reported is
-the first in that order, the same as reading them one by one.
+opened a key); the card and `review_list` in `readContactReviews`. When
+several fail, the one reported is the first in that order, the same as
+reading them one by one.
 
 `readReviewListKey` returns the contact's verified card with the key; pass it
 on and the card is not read again (a `cards` cache in the context does the same):

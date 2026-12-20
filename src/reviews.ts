@@ -686,8 +686,11 @@ export interface ReviewContext {
 	sessions?: ReadSessions | null;
 	/**
 	 * Verified cards, shared with the rest of the application (messaging's
-	 * `cards`). Without it every card is read from the server; with it a found
-	 * card is read once, and absent or failed reads are retried.
+	 * `cards`), for reading contacts' reviews and keys. Without it every card
+	 * is read from the server; with it a found card is read once, and absent
+	 * or failed reads are retried. Card reads go through the cache's own
+	 * transport. Sending the key always reads cards fresh, so a deleted
+	 * account is never sent one.
 	 */
 	cards?: CardCache | null;
 	now?: () => number;
@@ -703,9 +706,21 @@ const assertContext = (ctx: ReviewContext) => {
 	if (ctx.sessions && ctx.sessions.userHash !== ctx.identity.userHash) throw new TypeError('reviews: the read sessions belong to another identity');
 };
 
-/** The verified card of `userHash`, from the card cache when the context has one. */
-const readCard = (ctx: Pick<ReviewContext, 'transport' | 'cards'>, userHash: string): Promise<CardRead> =>
-	ctx.cards ? ctx.cards.read(userHash) : readVerifiedCard(ctx.transport, userHash);
+/**
+ * The verified card of `userHash`, from the card cache when the context has
+ * one. Any cache is held to the same answers as a fresh read: a rejection is
+ * `unavailable`, and a card of another account is `invalid`.
+ */
+const readCard = async (ctx: Pick<ReviewContext, 'transport' | 'cards'>, userHash: string): Promise<CardRead> => {
+	if (!ctx.cards) return readVerifiedCard(ctx.transport, userHash);
+	let read: CardRead;
+	try {
+		read = await ctx.cards.read(userHash);
+	} catch (error) {
+		return { kind: 'unavailable', error };
+	}
+	return read.kind === 'found' && read.card.user_hash !== userHash ? { kind: 'invalid', reason: 'the cache answered with another account\'s card' } : read;
+};
 
 const quoted = (value: string) => `'${value.replace(/'/g, "''")}'`;
 
@@ -946,7 +961,7 @@ const assertUserHashes = (hashes: readonly string[]) => {
  * does not stop the others; `sent` and `failed` keep the order of the input.
  */
 export const sendReviewListKey = async (
-	ctx: Pick<ReviewContext, 'transport' | 'identity' | 'now' | 'cards'>,
+	ctx: Pick<ReviewContext, 'transport' | 'identity' | 'now'>,
 	listKey: Uint8Array,
 	accountHashes: Iterable<string>,
 ): Promise<KeyDelivery> => {
@@ -955,7 +970,8 @@ export const sendReviewListKey = async (
 	assertUserHashes(accounts);
 	const outcomes = await Promise.all(
 		accounts.map(async (accountHash): Promise<KeyDeliveryFailure | null> => {
-			const card = await readCard(ctx, accountHash);
+			// Read fresh, past any cache: a cached card may have been deleted since
+			const card = await readVerifiedCard(ctx.transport, accountHash);
 			if (card.kind !== 'found' || card.deleted) return { kind: 'no_card', card };
 			const result = await sendMessage({ transport: ctx.transport, identity: ctx.identity, peerHash: accountHash, peerCard: card.card, parts, now: ctx.now });
 			return result.kind === 'sent' ? null : result;

@@ -6,7 +6,7 @@ import { canonicalPayload, rowMutation, rowSignableFields, toBase64, toBase64Unp
 import { decodeContent, encodeContent, previewText, quoteSnapshot } from '@buckitup/pq-client/content';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 import { sendMessage } from '@buckitup/pq-client/dialogSend';
-import { createCardCache } from '@buckitup/pq-client/cardCache';
+import { createCardCache, type CardCache, type CardRead } from '@buckitup/pq-client/cardCache';
 import type { Transport } from '@buckitup/pq-client/transport';
 import {
 	REVIEW_LIST_KEY_SLOT,
@@ -534,9 +534,19 @@ describe('a contact\'s reads', () => {
 			for (let i = 0; i < 2; i++) expect((await sendReviewListKey(authorCtx, listKey, [bob.userHash])).sent).toEqual([bob.userHash]);
 			return rec.reads.filter((t) => t === 'user_cards').length;
 		};
-		// Author's card for the key and for the reviews; Bob's card for each of two sends.
+		// Author's card for the key and for the reviews; Bob's card for each of
+		// two sends, which read fresh past the cache.
 		expect(await cardReads(false)).toBe(4);
-		expect(await cardReads(true)).toBe(2);
+		expect(await cardReads(true)).toBe(3);
+	});
+
+	it('hold any card cache to the answers of a fresh read', async () => {
+		const { author, bob, ctxOf } = await delivered();
+		const contactsOf = (cards: CardCache) => ({ ...ctxOf(bob), cards });
+		const failing: CardCache = { read: () => Promise.reject(new Error('down')), peek: () => null, remember: () => {} };
+		expect(await readReviewListKey(contactsOf(failing), author.userHash)).toMatchObject({ kind: 'unavailable' });
+		const misbound: CardCache = { read: async (): Promise<CardRead> => ({ kind: 'found', card: cardOf(bob), name: '', deleted: false }), peek: () => null, remember: () => {} };
+		expect(await readReviewListKey(contactsOf(misbound), author.userHash)).toMatchObject({ kind: 'no_card', card: { kind: 'invalid' } });
 	});
 });
 
