@@ -10,7 +10,9 @@ dist-tag.
 
 - `reviews`: contacts-only reviews: write, edit, delete, the review list
   key in User Storage, its delivery and rotation, reading a contact's
-  reviews. See [Reviews](docs/reviews.md).
+  reviews. See [Reviews](docs/reviews.md). An optional `cards` card cache in
+  the context saves repeated card reads; a contact's independent reads go
+  out together.
 - `content`: the `review_list_key` message part.
 - `rows` and `schema`: the `review` and `review_list` relations;
   `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).

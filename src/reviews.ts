@@ -14,7 +14,7 @@
 // nothing here logs them.
 import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 import { openAesGcm, sealAesGcm } from './aesGcm.js';
-import { readVerifiedCard, type CardRead } from './cardCache.js';
+import { readVerifiedCard, type CardCache, type CardRead } from './cardCache.js';
 import { isKey32B64, type ContentPart, type ReviewListKeyPart } from './content.js';
 import { createDialogReader } from './dialogReader.js';
 import { nowSeconds, sendMessage, type SendResult } from './dialogSend.js';
@@ -684,11 +684,17 @@ export interface ReviewContext {
 	/** The identity's own User Storage: the review list key lives there. */
 	storage: UserStorage;
 	sessions?: ReadSessions | null;
+	/**
+	 * Verified cards, shared with the rest of the application (messaging's
+	 * `cards`). Without it every card is read from the server; with it a found
+	 * card is read once, and absent or failed reads are retried.
+	 */
+	cards?: CardCache | null;
 	now?: () => number;
 	maxAttempts?: number;
 }
 
-export type ReaderContext = Pick<ReviewContext, 'transport' | 'identity' | 'sessions'>;
+export type ReaderContext = Pick<ReviewContext, 'transport' | 'identity' | 'sessions' | 'cards'>;
 
 const nowOf = (ctx: Pick<ReviewContext, 'now'>) => (ctx.now ?? nowSeconds)();
 
@@ -696,6 +702,10 @@ const assertContext = (ctx: ReviewContext) => {
 	if (ctx.storage.ownerHash !== ctx.identity.userHash) throw new TypeError('reviews: the storage belongs to another identity');
 	if (ctx.sessions && ctx.sessions.userHash !== ctx.identity.userHash) throw new TypeError('reviews: the read sessions belong to another identity');
 };
+
+/** The verified card of `userHash`, from the card cache when the context has one. */
+const readCard = (ctx: Pick<ReviewContext, 'transport' | 'cards'>, userHash: string): Promise<CardRead> =>
+	ctx.cards ? ctx.cards.read(userHash) : readVerifiedCard(ctx.transport, userHash);
 
 const quoted = (value: string) => `'${value.replace(/'/g, "''")}'`;
 
@@ -936,7 +946,7 @@ const assertUserHashes = (hashes: readonly string[]) => {
  * does not stop the others; `sent` and `failed` keep the order of the input.
  */
 export const sendReviewListKey = async (
-	ctx: Pick<ReviewContext, 'transport' | 'identity' | 'now'>,
+	ctx: Pick<ReviewContext, 'transport' | 'identity' | 'now' | 'cards'>,
 	listKey: Uint8Array,
 	accountHashes: Iterable<string>,
 ): Promise<KeyDelivery> => {
@@ -945,7 +955,7 @@ export const sendReviewListKey = async (
 	assertUserHashes(accounts);
 	const outcomes = await Promise.all(
 		accounts.map(async (accountHash): Promise<KeyDeliveryFailure | null> => {
-			const card = await readVerifiedCard(ctx.transport, accountHash);
+			const card = await readCard(ctx, accountHash);
 			if (card.kind !== 'found' || card.deleted) return { kind: 'no_card', card };
 			const result = await sendMessage({ transport: ctx.transport, identity: ctx.identity, peerHash: accountHash, peerCard: card.card, parts, now: ctx.now });
 			return result.kind === 'sent' ? null : result;
@@ -1039,7 +1049,7 @@ type CardOrFailure = { kind: 'found'; card: UserCardRow } | { kind: 'no_card'; c
 
 /** The contact's verified card, or why there is none. */
 const cardOrFailure = async (ctx: ReaderContext, contactHash: string): Promise<CardOrFailure> => {
-	const read = await readVerifiedCard(ctx.transport, contactHash);
+	const read = await readCard(ctx, contactHash);
 	if (read.kind === 'found') return { kind: 'found', card: read.card };
 	return read.kind === 'unavailable' ? { kind: 'unavailable', error: read.error } : { kind: 'no_card', card: read };
 };
@@ -1062,11 +1072,19 @@ export type ContactListKeyRead =
  */
 export const readReviewListKey = async (ctx: ReaderContext, contactHash: string): Promise<ContactListKeyRead> => {
 	if (!isUserHash(contactHash)) throw new TypeError('reviews: the contact must be a user_hash');
-	const card = await cardOrFailure(ctx, contactHash);
-	if (card.kind !== 'found') return card;
 	const dialog = dialogHash(ctx.identity.userHash, contactHash);
 	const scope = `dialog_hash = ${quoted(dialog)} AND sender_hash = ${quoted(contactHash)}`;
-	const keyRows = await readRows(ctx, 'dialog_keys', scope);
+	// The three reads depend on the contact's hash alone and go out together
+	// (none of them throws). They are judged in the order of the steps that use
+	// them: the card, the dialog_keys row and the key it opens, the messages.
+	// When several fail, the first of these is reported, as if they had been
+	// read one by one.
+	const [card, keyRows, messageRows] = await Promise.all([
+		cardOrFailure(ctx, contactHash),
+		readRows(ctx, 'dialog_keys', scope),
+		readRows(ctx, 'dialog_messages', scope),
+	]);
+	if (card.kind !== 'found') return card;
 	if (keyRows.kind === 'unavailable') return keyRows;
 	const keyRow = keyRows.rows.find((r) => r.dialog_hash === dialog && r.sender_hash === contactHash);
 	if (!keyRow) return { kind: 'absent' };
@@ -1074,7 +1092,6 @@ export const readReviewListKey = async (ctx: ReaderContext, contactHash: string)
 	const peerKey = await reader.peerKey(contactHash, keyRow as unknown as DialogKeyRow, card.card);
 	if (peerKey.status === 'deleted') return { kind: 'absent' };
 	if (peerKey.status !== 'ok') return { kind: 'invalid', reason: peerKey.status === 'invalid' ? peerKey.reason : 'undecryptable' };
-	const messageRows = await readRows(ctx, 'dialog_messages', scope);
 	if (messageRows.kind === 'unavailable') return messageRows;
 	const newestFirst = (messageRows.rows as DialogMessageRow[])
 		.filter((row) => row.sender_hash === contactHash)
@@ -1106,14 +1123,15 @@ export const readContactReviews = async (
 	{ card }: { card?: UserCardRow } = {},
 ): Promise<ContactReviewsRead> => {
 	if (!isUserHash(contactHash)) throw new TypeError('reviews: the contact must be a user_hash');
-	let authorCard = card ?? null;
-	if (!authorCard) {
-		const read = await cardOrFailure(ctx, contactHash);
-		if (read.kind !== 'found') return read;
-		authorCard = read.card;
-	}
-	if (authorCard.user_hash !== contactHash) throw new TypeError('reviews: the card is not the contact\'s');
-	const list = await readRows(ctx, 'review_list', `user_hash = ${quoted(contactHash)}`);
+	if (card && card.user_hash !== contactHash) throw new TypeError('reviews: the card is not the contact\'s');
+	// The card and the list go out together; a failed card read is reported
+	// before a failed list read, as if they had been read one by one.
+	const [author, list] = await Promise.all([
+		card ? ({ kind: 'found', card } as const) : cardOrFailure(ctx, contactHash),
+		readRows(ctx, 'review_list', `user_hash = ${quoted(contactHash)}`),
+	]);
+	if (author.kind !== 'found') return author;
+	const authorCard = author.card;
 	if (list.kind === 'unavailable') return list;
 	const origins = new Set<string>();
 	for (const row of list.rows) {

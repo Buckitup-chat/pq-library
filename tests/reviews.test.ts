@@ -6,6 +6,8 @@ import { canonicalPayload, rowMutation, rowSignableFields, toBase64, toBase64Unp
 import { decodeContent, encodeContent, previewText, quoteSnapshot } from '@buckitup/pq-client/content';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 import { sendMessage } from '@buckitup/pq-client/dialogSend';
+import { createCardCache } from '@buckitup/pq-client/cardCache';
+import type { Transport } from '@buckitup/pq-client/transport';
 import {
 	REVIEW_LIST_KEY_SLOT,
 	ReviewContentError,
@@ -441,6 +443,86 @@ describe('contacts-only reviews over the server', () => {
 		const read = await contactReads(ctx, author.userHash, rotated.key);
 		expect(read.rejected).toEqual([]);
 		expect(read.reviews.map((r) => r.text).sort()).toEqual(['Late', 'One']);
+	});
+});
+
+/** The server's transport, recording the tables read, the most reads in flight at once, and failing the reads of `failing`. */
+const recording = (server: FakePqServer, failing: readonly string[] = []) => {
+	const reads: string[] = [];
+	const inFlight: string[] = [];
+	let together: string[] = [];
+	const transport: ReviewContext['transport'] = {
+		ingest: server.transport.ingest,
+		readShapeOnce: async <T,>(table: string, where: string, opts?: Parameters<Transport['readShapeOnce']>[2]) => {
+			reads.push(table);
+			inFlight.push(table);
+			if (inFlight.length > together.length) together = [...inFlight].sort();
+			try {
+				if (failing.includes(table)) throw new TypeError(`${table} failed`);
+				return await server.transport.readShapeOnce<T>(table, where, opts);
+			} finally {
+				inFlight.splice(inFlight.indexOf(table), 1);
+			}
+		},
+	};
+	return { transport, reads, together: () => together };
+};
+
+describe('a contact\'s reads', () => {
+	/** The author has a review and has sent Bob the list key. */
+	const delivered = async () => {
+		const env = await setup();
+		await written(env.ctx, { originHash: env.originHash, rating: 5, text: 'Great' });
+		const stored = await loadReviewListKey(env.ctx.storage);
+		if (stored.kind !== 'found') throw new Error('no key stored');
+		expect((await sendReviewListKey(env.ctx, stored.keys.key, [env.bob.userHash])).sent).toEqual([env.bob.userHash]);
+		return { ...env, listKey: stored.keys.key };
+	};
+
+	it('go out together: the card, dialog_keys and dialog_messages for the key; the card and review_list for the reviews', async () => {
+		const { server, author, bob, ctxOf, listKey } = await delivered();
+		const keyReads = recording(server);
+		expect(await readReviewListKey({ ...ctxOf(bob), transport: keyReads.transport }, author.userHash)).toMatchObject({ kind: 'found', key: listKey });
+		expect(keyReads.together()).toEqual(['dialog_keys', 'dialog_messages', 'user_cards']);
+
+		const listReads = recording(server);
+		const read = await readContactReviews({ ...ctxOf(bob), transport: listReads.transport }, author.userHash, listKey);
+		expect(read).toMatchObject({ kind: 'read', reviews: [{ text: 'Great' }] });
+		expect(listReads.together()).toEqual(['review_list', 'user_cards']);
+	});
+
+	it('report the first failure in the order card, dialog_keys, dialog_messages (card, review_list for the reviews)', async () => {
+		const { server, author, bob, ctxOf, listKey } = await delivered();
+		const failedWith = async (read: Promise<unknown>) => {
+			const result = (await read) as { kind: string; error?: unknown };
+			expect(result.kind).toBe('unavailable');
+			return (result.error as Error).message;
+		};
+		const keyWith = (failing: string[]) => failedWith(readReviewListKey({ ...ctxOf(bob), transport: recording(server, failing).transport }, author.userHash));
+		expect(await keyWith(['user_cards', 'dialog_keys', 'dialog_messages'])).toBe('user_cards failed');
+		expect(await keyWith(['dialog_keys', 'dialog_messages'])).toBe('dialog_keys failed');
+		expect(await keyWith(['dialog_messages'])).toBe('dialog_messages failed');
+		const listWith = (failing: string[]) => failedWith(readContactReviews({ ...ctxOf(bob), transport: recording(server, failing).transport }, author.userHash, listKey));
+		expect(await listWith(['user_cards', 'review_list'])).toBe('user_cards failed');
+		expect(await listWith(['review_list'])).toBe('review_list failed');
+	});
+
+	it('read a card once with a card cache in the context, and on every call without one', async () => {
+		const { server, author, bob, ctx, ctxOf, listKey } = await delivered();
+		const cardReads = async (cached: boolean) => {
+			const rec = recording(server);
+			const cards = cached ? createCardCache(rec.transport) : undefined;
+			const bobCtx: ReviewContext = { ...ctxOf(bob), transport: rec.transport, cards };
+			const key = await readReviewListKey(bobCtx, author.userHash);
+			if (key.kind !== 'found') throw new Error(`key: ${JSON.stringify(key)}`);
+			expect(await readContactReviews(bobCtx, author.userHash, key.key)).toMatchObject({ kind: 'read', reviews: [{ text: 'Great' }] });
+			const authorCtx: ReviewContext = { ...ctx, transport: rec.transport, cards };
+			for (let i = 0; i < 2; i++) expect((await sendReviewListKey(authorCtx, listKey, [bob.userHash])).sent).toEqual([bob.userHash]);
+			return rec.reads.filter((t) => t === 'user_cards').length;
+		};
+		// Author's card for the key and for the reviews; Bob's card for each of two sends.
+		expect(await cardReads(false)).toBe(4);
+		expect(await cardReads(true)).toBe(2);
 	});
 });
 
