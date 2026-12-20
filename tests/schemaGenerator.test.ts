@@ -40,6 +40,11 @@ describe('parseSchema', () => {
 		expect(parsed.fields).toContainEqual(['contacts_only_flag', 'bool']);
 	});
 
+	it('unions the columns of every drop_unless_true call, each once', () => {
+		const parsed = parseSchema(source('[:contacts_only_flag]) |> Integrity.drop_unless_true([:deleted_flag, :contacts_only_flag]'), 'review.ex');
+		expect(parsed.whenTrue).toEqual(['contacts_only_flag', 'deleted_flag']);
+	});
+
 	it('refuses a drop_unless_true column that is not a boolean', () => {
 		expect(() => parseSchema(source('[:author_hash]'), 'review.ex')).toThrow(/author_hash, which is not a boolean column/);
 	});

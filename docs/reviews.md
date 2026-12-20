@@ -52,7 +52,7 @@ an integer is a `ReviewContentError`.
 | Call | Writes |
 | --- | --- |
 | `writeContactsReview(ctx, { originHash, rating, text, place? })` | the list key first when the author has none (`listKeyCreated`), then the review and its list row |
-| `editReview(ctx, reviewHash, { rating, text, place? })` | a new revision: new content under the same review key, `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base is re-read and retried |
+| `editReview(ctx, reviewHash, { rating, text, place? })` | a new revision: new content under the same review key, `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
 | `deleteReview(ctx, reviewHash)` | the review with `deleted_flag`, then the list row with `deleted_flag`; calling it again finishes an incomplete deletion |
 
 A deleted revision keeps its `content_b64` and the list row its `password_b64`:
@@ -76,7 +76,15 @@ or read as a key.
 The key reaches a contact as a dialog message `{"review_list_key": ["<key>"]}`
 (base64 without padding), sent with `sendReviewListKey(ctx, key, accountHashes)`
 through the ordinary dialog sending of `dialogSend`. Which accounts are the
-author's contacts is the application's decision. A reader takes the newest
+author's contacts is the application's decision.
+
+`listKeyCreated` (on a published and on an incomplete `writeContactsReview`)
+is a hint, not the record: a stored key whose answer was lost reads as found
+next time and is never reported created. The application keeps which
+contacts have received the current key and sends it to every contact that has
+not, after each write and each rotation.
+
+A reader takes the newest
 such message from the author (`latestReviewListKey`, or `readReviewListKey`
 over a transport): a rotation sends a new key, and the old one stops opening
 the list rows.
@@ -87,10 +95,14 @@ the list rows.
 `accountHashes`:
 
 1. A new key is stored with the old one as `previous_key_b64`.
-2. Every own `review_list` row, deleted ones included, is re-sealed under the
-   new key in one `/ingest`. A row that does not verify or that no old key
-   opens is left as it is and reported in `skipped`.
-3. `previous_key_b64` is cleared.
+2. Every own live `review_list` row is re-sealed under the new key in one
+   `/ingest`. A deleted row (it keeps its `password_b64`), one that does not
+   verify, and one no old key opens are left as they are and reported in
+   `skipped`.
+3. The rows are read again, and rows another device wrote under the old key
+   meanwhile are re-sealed, until a read finds none (within `maxAttempts`;
+   otherwise the rotation stays unfinished). Then `previous_key_b64` is
+   cleared.
 4. The new key is sent to `accountHashes`.
 
 An interrupted rotation is finished by calling it again: it resumes with the
@@ -122,3 +134,15 @@ An `OpenedReview` carries `rating`, `text`, `place`, `authorHash`,
 `originHash`, `ownerTimestamp` (the last revision), `edited` and
 `contactsOnly`. `groupReviewsByPlace` groups them by Google place id, else the
 application's place id, else the origin.
+
+## Limits and costs
+
+- Rotation cuts a removed contact off future reviews and future list keys, but
+  a review it already opened keeps its review key, so it can still read later
+  edits of that review; deleting and re-writing the review cuts it off.
+- `readReviewListKey` reads the contact's whole dialog history and opens
+  messages newest first until the first key part: its cost grows with the
+  history.
+- `readContactReviews` reads every review at each origin the contact
+  reviewed (the scope of the service's reference reader), then keeps the
+  contact's rows.

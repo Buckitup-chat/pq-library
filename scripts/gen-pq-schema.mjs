@@ -94,15 +94,15 @@ export const parseSchema = (source, file) => {
 	// Integrity.drop_unless_true([...]) leaves a boolean out of the payload
 	// unless it is true: a column added to a table that already holds signed
 	// rows, which were signed without it and keep verifying.
+	// Every call counts: their names are unioned.
 	const whenTrue = [];
-	const unlessTrue = source.match(/drop_unless_true\(\[([^\]]+)\]\)/);
-	if (unlessTrue) {
+	for (const unlessTrue of source.matchAll(/drop_unless_true\(\[([^\]]+)\]\)/g)) {
 		for (const name of unlessTrue[1].split(',')) {
 			const field = name.trim().replace(/^:/, '');
 			if (fields.find(([f]) => f === field)?.[1] !== 'bool') {
 				throw new Error(`${file}: drop_unless_true names ${field}, which is not a boolean column`);
 			}
-			whenTrue.push(field);
+			if (!whenTrue.includes(field)) whenTrue.push(field);
 		}
 	}
 

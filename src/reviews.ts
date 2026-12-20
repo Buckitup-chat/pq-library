@@ -376,14 +376,19 @@ export interface ListKeyRotation {
 	mutations: RowMutation[];
 	/** Review hashes of rows already under the new key: nothing to write. */
 	current: string[];
-	/** Rows the old keys do not open, or that are not the author's own verified rows: left as they are. */
-	skipped: Array<{ reviewHash: string; reason: 'not_own' | 'unverified' | 'undecryptable' }>;
+	/**
+	 * Rows left as they are: not the author's own verified rows, deleted (a
+	 * deleted row keeps its password_b64; re-sealed, it would hand the deleted
+	 * review to whoever gets the new key), or not opened by the old keys.
+	 */
+	skipped: Array<{ reviewHash: string; reason: 'not_own' | 'unverified' | 'deleted' | 'undecryptable' }>;
 }
 
 /**
  * The author's list rows re-sealed under a new review list key: each review
  * key opened with the old key (or any of `oldKeys`), sealed under `newKey`,
- * at a newer owner_timestamp. Deleted rows are rotated too, keeping their flag.
+ * at a newer owner_timestamp. Deleted rows stay under the key they had and
+ * are reported in `skipped`.
  */
 export const buildListKeyRotation = async (
 	author: IdentityHandle,
@@ -405,6 +410,10 @@ export const buildListKeyRotation = async (
 		}
 		if (verifyRow('review_list', row, author.signPkey).status !== 'ok') {
 			out.skipped.push({ reviewHash, reason: 'unverified' });
+			continue;
+		}
+		if (wireBool(row.deleted_flag)) {
+			out.skipped.push({ reviewHash, reason: 'deleted' });
 			continue;
 		}
 		if (await openWithAny([newKey], row.password_b64)) {
@@ -762,23 +771,25 @@ export const publishContactsReview = async (ctx: ReviewContext, built: Pick<Buil
 
 export type WriteContactsReview =
 	| (Extract<PublishReview, { kind: 'published' }> & { listKeyCreated: boolean })
-	| (Extract<PublishReview, { kind: 'incomplete' }> & { built?: BuiltReview });
+	| (Extract<PublishReview, { kind: 'incomplete' }> & { listKeyCreated: boolean; built?: BuiltReview });
 
 /**
  * Writes a new contacts-only review at an origin: the review list key from
  * User Storage (made and stored first when the author has none), then the
- * review and its list row. With `listKeyCreated`, send the new key to the
- * author's contacts (sendReviewListKey). An incomplete write carries the
+ * review and its list row. With `listKeyCreated` (on an incomplete write
+ * too: the key is stored even when the review is not), send the new key to
+ * the author's contacts (sendReviewListKey). An incomplete write carries the
  * built rows to resend.
  */
 export const writeContactsReview = async (ctx: ReviewContext, input: Omit<ContactsReviewInput, 'ownerTimestamp'>): Promise<WriteContactsReview> => {
 	assertContext(ctx);
 	const key = await ensureReviewListKey(ctx.storage, () => nowOf(ctx));
-	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key };
+	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key, listKeyCreated: false };
+	const listKeyCreated = key.kind === 'created';
 	const built = await buildContactsReview(ctx.identity, key.keys.key, { ...input, ownerTimestamp: nowOf(ctx) });
 	const published = await publishContactsReview(ctx, built);
-	if (published.kind === 'published') return { ...published, listKeyCreated: key.kind === 'created' };
-	return { ...published, completed: ['key', ...published.completed], built };
+	if (published.kind === 'published') return { ...published, listKeyCreated };
+	return { ...published, completed: ['key', ...published.completed], listKeyCreated, built };
 };
 
 export type OwnRows<T> = { kind: 'rows'; rows: T[]; unverified: Record<string, unknown>[] } | { kind: 'unavailable'; error: unknown };
@@ -829,6 +840,15 @@ const assertReviewHash = (reviewHash: string) => {
 };
 
 /**
+ * A revision built on a tip that is no longer the tip. The service checks the
+ * timestamp first (`timestamp not newer`), then the chain: another device's
+ * edit at an older timestamp than ours fails on parent_sign_hash
+ * (chat Review.Validation, check_review_update_versioning).
+ */
+const isStaleBase = (rejection: WriteRejection) =>
+	rejection.kind === 'stale_timestamp' || (rejection.kind === 'validation' && 'parent_sign_hash' in rejection.details);
+
+/**
  * Edits the identity's review: reads the tip and the list row, opens the
  * review key with the stored review list key, writes the new revision. A
  * stale base (another device edited meanwhile) is re-read and retried.
@@ -855,7 +875,7 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 		const outcome = await tryIngest(ctx, [rowMutation('review', review, 'update')]);
 		if (outcome.kind === 'unknown') return { kind: 'unknown', detail: outcome.error };
 		if (outcome.kind === 'written') return { kind: 'written', review };
-		if (outcome.rejection.kind !== 'stale_timestamp' || attempt >= (ctx.maxAttempts ?? 3)) return { kind: 'rejected', rejection: outcome.rejection };
+		if (!isStaleBase(outcome.rejection) || attempt >= (ctx.maxAttempts ?? 3)) return { kind: 'rejected', rejection: outcome.rejection };
 		current = await readOwn<ReviewRow>(ctx, 'review', reviewHash);
 	}
 };
@@ -951,8 +971,8 @@ export type RotateListKey =
  * `accountHashes`: a new key stored in User Storage with the old one beside
  * it, every own list row re-sealed under the new key, the old key dropped,
  * then the new key sent to `accountHashes`. A removed contact keeps what it
- * has read already. List rows that do not verify are left as they are and
- * reported in `skipped`.
+ * has read already. List rows that do not verify, and deleted ones, are left
+ * as they are and reported in `skipped`.
  */
 export const rotateReviewListKey = async (ctx: ReviewContext, accountHashes: Iterable<string>): Promise<RotateListKey> => {
 	assertContext(ctx);
@@ -980,16 +1000,25 @@ export const rotateReviewListKey = async (ctx: ReviewContext, accountHashes: Ite
 		if (written.value?.key_b64 !== record.key_b64) return incomplete([], 'key', { kind: 'mismatch' });
 	}
 
-	let rotation: ListKeyRotation;
-	for (let attempt = 1; ; attempt++) {
+	// Read, re-seal, and read again until a read finds nothing left under an
+	// old key: a review another device wrote with the key it loaded before step
+	// one lands under the old key after our read, and clearing the previous key
+	// then would leave it unreadable to the new key's holders.
+	const maxAttempts = ctx.maxAttempts ?? 3;
+	const rows: ReviewListRow[] = [];
+	let skipped: ListKeyRotation['skipped'];
+	for (let pass = 1; ; pass++) {
 		// Unverified rows go to the builder too, which reports them in `skipped`.
 		const own = await readRows(ctx, 'review_list', `user_hash = ${quoted(ctx.identity.userHash)}`);
 		if (own.kind === 'unavailable') return incomplete(['key'], 'rows', { kind: 'unavailable', detail: own.error });
-		rotation = await buildListKeyRotation(ctx.identity, own.rows as ReviewListRow[], oldKeys, newKey, nowOf(ctx));
+		const rotation = await buildListKeyRotation(ctx.identity, own.rows as ReviewListRow[], oldKeys, newKey, nowOf(ctx));
+		skipped = rotation.skipped;
 		if (!rotation.mutations.length) break;
+		// Rows keep arriving under the old key: the previous key stays, and a later call finishes.
+		if (pass > maxAttempts) return incomplete(['key'], 'rows', { kind: 'mismatch', detail: { pending: rotation.rows.map((r) => r.review_hash) } });
 		const outcome = await tryIngest(ctx, rotation.mutations);
-		if (outcome.kind === 'written') break;
-		if (outcome.kind === 'unknown' || outcome.rejection.kind !== 'stale_timestamp' || attempt >= (ctx.maxAttempts ?? 3)) {
+		if (outcome.kind === 'written') rows.push(...rotation.rows);
+		else if (outcome.kind === 'unknown' || outcome.rejection.kind !== 'stale_timestamp' || pass >= maxAttempts) {
 			return incomplete(['key'], 'rows', failureOf(outcome));
 		}
 	}
@@ -1001,7 +1030,7 @@ export const rotateReviewListKey = async (ctx: ReviewContext, accountHashes: Ite
 	if (settled.value?.key_b64 !== newB64) return incomplete(['key', 'rows'], 'settle', { kind: 'mismatch' });
 
 	const delivery = await sendReviewListKey(ctx, newKey, accounts);
-	return { kind: 'rotated', key: newKey, rows: rotation.rows, skipped: rotation.skipped, delivery };
+	return { kind: 'rotated', key: newKey, rows, skipped, delivery };
 };
 
 // --- A contact's side ---

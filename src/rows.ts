@@ -79,8 +79,11 @@ const schemaOf = (relation: string): SignableSchema => {
 	return schema;
 };
 
+/** Throws for a relation the signable-field table does not know. */
+const assertKnownRelation = (relation: string): void => void schemaOf(relation);
+
 export const rowSignableFields = (relation: string, row: Record<string, unknown>): SignableFields => {
-	schemaOf(relation);
+	assertKnownRelation(relation);
 	const fields = signableFields(relation, row);
 	if (!fields) throw new TypeError(`${relation} row lacks signable field(s): ${missingSignableFields(relation, row).join(', ')}`);
 	for (const [field, allowed] of Object.entries(ENUM_VALUES[relation] ?? {})) {
@@ -109,7 +112,7 @@ export const verifyRow = (
 	row: Record<string, unknown>,
 	signPkey: string | Uint8Array,
 ): RowVerdict => {
-	schemaOf(relation);
+	assertKnownRelation(relation);
 	const signB64 = row.sign_b64;
 	if (!signB64 || (typeof signB64 !== 'string' && !(signB64 instanceof Uint8Array))) {
 		return { status: 'invalid', reason: 'missing_signature' };

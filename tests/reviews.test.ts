@@ -19,7 +19,9 @@ import {
 	loadReviewListKey,
 	newReviewListKey,
 	openContactReviews,
+	openReviewKey,
 	parseReviewContent,
+	publishContactsReview,
 	readContactReviews,
 	readReviewListKey,
 	reviewListKeyContent,
@@ -340,6 +342,105 @@ describe('contacts-only reviews over the server', () => {
 		expect((await ctx.storage.updateSlot(REVIEW_LIST_KEY_SLOT, () => ({ key_b64: 'not a key' }))).kind).toBe('written');
 		expect(await writeContactsReview(ctx, { originHash, rating: 5, text: 'x' })).toMatchObject({ kind: 'incomplete', failed: 'key', reason: { kind: 'malformed' } });
 		expect(await loadReviewListKey(ctx.storage)).toMatchObject({ kind: 'malformed' });
+	});
+
+	it('rotation leaves a deleted list row under its old key and reports it in skipped', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const kept = await written(ctx, { originHash, rating: 5, text: 'Keep' });
+		const gone = await written(ctx, { originHash, rating: 1, text: 'Gone' });
+		expect((await deleteReview(ctx, gone.review.review_hash)).kind).toBe('deleted');
+		const at = `${author.userHash}|${gone.review.review_hash}`;
+		const before = server.tables.get('review_list')!.get(at)!;
+
+		const rotated = await rotateReviewListKey(ctx, []);
+		if (rotated.kind !== 'rotated') throw new Error(`rotate: ${JSON.stringify(rotated)}`);
+		expect(rotated.rows.map((r) => r.review_hash)).toEqual([kept.review.review_hash]);
+		expect(rotated.skipped).toEqual([{ reviewHash: gone.review.review_hash, reason: 'deleted' }]);
+		// The deleted row is untouched: the new key's holders cannot open its review key.
+		expect(server.tables.get('review_list')!.get(at)).toEqual(before);
+		await expect(openReviewKey(rotated.key, String(before.password_b64))).rejects.toThrow();
+	});
+
+	it('an incomplete first write still reports listKeyCreated, so the caller sends the stored key', async () => {
+		const { server, originHash, ctx } = await setup();
+		const failing: ReviewContext = {
+			...ctx,
+			transport: {
+				readShapeOnce: server.transport.readShapeOnce,
+				ingest: async (mutations, sign, opts) => {
+					if (JSON.stringify(mutations).includes('"relation":"review"')) throw new TypeError('Failed to fetch');
+					return server.transport.ingest(mutations, sign, opts);
+				},
+			},
+		};
+		expect(await writeContactsReview(failing, { originHash, rating: 5, text: 'x' })).toMatchObject({
+			kind: 'incomplete',
+			completed: ['key'],
+			failed: 'review',
+			listKeyCreated: true,
+		});
+		expect((await written(ctx, { originHash, rating: 5, text: 'x' })).listKeyCreated).toBe(false);
+	});
+
+	it('an edit beaten by another device\'s edit at an older timestamp (parent_sign_hash refused) re-reads the tip and chains on it', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const first = await written(ctx, { originHash, rating: 3, text: 'Fine' });
+		ctx.now!();
+		ctx.now!(); // room for the other device's timestamp between the tip's and ours
+		const others: ReviewRow[] = [];
+		const outcomes: unknown[] = [];
+		const racing: ReviewContext = {
+			...ctx,
+			transport: {
+				readShapeOnce: server.transport.readShapeOnce,
+				ingest: async (mutations, sign, opts) => {
+					if (!others.length) {
+						const ours = (mutations[0] as { changes: Record<string, unknown> }).changes;
+						const other = await buildReviewEdit(author, first.review, newReviewListKey(), { rating: 1, text: 'Other device', ownerTimestamp: Number(ours.owner_timestamp) - 1 });
+						expect((await server.transport.ingest([other.mutation], author.sign)).kind).toBe('written');
+						others.push(other.review);
+					}
+					const outcome = await server.transport.ingest(mutations, sign, opts);
+					outcomes.push(outcome);
+					return outcome;
+				},
+			},
+		};
+		const edited = await editReview(racing, first.review.review_hash, { rating: 4, text: 'Mine' });
+		// The server's answer to the stale base, as chat's check_review_update_versioning gives it.
+		expect(outcomes[0]).toMatchObject({ kind: 'rejected', rejection: { kind: 'validation', details: { parent_sign_hash: ['does not match current version'] } } });
+		expect(edited).toMatchObject({ kind: 'written', review: { parent_sign_hash: others[0].sign_hash } });
+		expect(server.tables.get('review')!.get(first.review.review_hash)!.sign_hash).toBe(edited.kind === 'written' && edited.review.sign_hash);
+	});
+
+	it('rotation re-seals a list row another device wrote under the old key after the rotation read the rows', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const one = await written(ctx, { originHash, rating: 5, text: 'One' });
+		const before = await loadReviewListKey(ctx.storage);
+		if (before.kind !== 'found') throw new Error('no key');
+		const late: ReviewRow[] = [];
+		const racing: ReviewContext = {
+			...ctx,
+			transport: {
+				readShapeOnce: server.transport.readShapeOnce,
+				ingest: async (mutations, sign, opts) => {
+					if (!late.length && JSON.stringify(mutations).includes('"relation":"review_list"')) {
+						// Another device loaded the key before the rotation stored a new one, and writes a review under it now.
+						const built = await buildContactsReview(author, before.keys.key, { originHash, rating: 4, text: 'Late', ownerTimestamp: ctx.now!() });
+						expect(await publishContactsReview(ctx, built)).toMatchObject({ kind: 'published' });
+						late.push(built.review);
+					}
+					return server.transport.ingest(mutations, sign, opts);
+				},
+			},
+		};
+		const rotated = await rotateReviewListKey(racing, []);
+		if (rotated.kind !== 'rotated') throw new Error(`rotate: ${JSON.stringify(rotated)}`);
+		expect(rotated.rows.map((r) => r.review_hash).sort()).toEqual([one.review.review_hash, late[0].review_hash].sort());
+		expect(await loadReviewListKey(ctx.storage)).toMatchObject({ kind: 'found', keys: { key: rotated.key, previous: null } });
+		const read = await contactReads(ctx, author.userHash, rotated.key);
+		expect(read.rejected).toEqual([]);
+		expect(read.reviews.map((r) => r.text).sort()).toEqual(['Late', 'One']);
 	});
 });
 
