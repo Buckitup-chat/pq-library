@@ -21,9 +21,7 @@ dist-tag.
 - `transport`: `ingest(mutations, sign, { nonce })` sends `auth.nonce` next
   to the key proof; `isWriteNonce` and `assertWriteNonce` check its format
   (24 bytes, base64url without padding).
-- `origins`: `ensureOriginSetting` writes a setting that is absent or
-  deleted and keeps an explicit other value; `readOriginSetting` reads one
-  setting verified.
+- `origins`: `ensureOriginSetting` (a default that keeps an explicit value), `readOriginSetting`.
 - `content`: the `review_list_key` message part.
 - `rows` and `schema`: the `review` and `review_list` relations;
   `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).

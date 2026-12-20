@@ -18,7 +18,7 @@ import {
 } from '@buckitup/pq-client/origins';
 import { rowMutation, verifyRow, toBase64 } from '@buckitup/pq-client/rows';
 import { createReadSessions, createTransport, type Transport } from '@buckitup/pq-client/transport';
-import { createFakePqServer, type FakePqServer } from './helpers/fakePqServer';
+import { createFakePqServer, isIngestOf, type FakePqServer } from './helpers/fakePqServer';
 
 const ownerOn = async (server: FakePqServer, keys: IdentityKeys = generateIdentityKeys()) => {
 	const owner = openIdentity(keys);
@@ -30,9 +30,6 @@ const contextOn = (server: FakePqServer, keys: IdentityKeys, transport: Pick<Tra
 	const owner = openIdentity(keys);
 	return { transport, owner, storage: createUserStorage({ transport, owner }) };
 };
-
-const ingestsOf = (server: FakePqServer, relation: string) =>
-	server.requests.filter((r) => r.path === '/ingest' && JSON.stringify(r.body).includes(`"relation":"${relation}"`));
 
 describe('venue creation', () => {
 	it('VO creates V, keeps its keys; another client with VO\'s keys loads V and acts as V', async () => {
@@ -49,9 +46,9 @@ describe('venue creation', () => {
 		expect(origin).toMatchObject({ origin_hash: originHash, owner_hash: vo.owner.userHash, name: 'Cafe', moderation_mode: 'post' });
 		expect(String(origin.sign_hash)).toMatch(/^ors_[0-9a-f]{128}$/);
 		expect(verifyOriginRow(origin, { venueSignPkey: String(venueCard.sign_pkey), ownerSignPkey: vo.owner.signPkey })).toEqual({ status: 'ok', signer: 'venue' });
-		const cardWrite = ingestsOf(server, 'user_cards').at(-1)!;
+		const cardWrite = server.ingestsOf('user_cards').at(-1)!;
 		expect((cardWrite.body!.mutations as unknown[])).toHaveLength(1);
-		expect((ingestsOf(server, 'origins')[0].body!.mutations as unknown[])).toHaveLength(1);
+		expect((server.ingestsOf('origins')[0].body!.mutations as unknown[])).toHaveLength(1);
 
 		const elsewhere = contextOn(server, keys, createTransport({ baseUrl: 'https://fake.example/electric/v1', fetch: server.fetch }));
 		const loaded = await openOrigin(elsewhere, originHash);
@@ -89,7 +86,7 @@ describe('venue creation', () => {
 		const slot = await again.storage.readSlot<OriginsSlot>(ORIGINS_SLOT);
 		expect(slot.kind === 'found' && Object.keys(slot.value)).toEqual([originHash]);
 		expect(await resumeOrigin(again, originHash, { name: 'Cafe' })).toMatchObject({ kind: 'created', originHash });
-		expect(ingestsOf(server, 'origins')).toHaveLength(1);
+		expect(server.ingestsOf('origins')).toHaveLength(1);
 	});
 
 	it('publishes nothing when the keys cannot be stored', async () => {
@@ -105,14 +102,12 @@ describe('venue creation', () => {
 		expect(server.tables.get('user_cards')!.size).toBe(1);
 	});
 
-	const storageIngest = (path: string, body: Record<string, unknown> | null) => path === '/ingest' && JSON.stringify(body).includes('"relation":"user_storage"');
-
 	it('keys sent but not answered, never committed: the result names V as unknown, nothing is published, and resume says V was never stored', async () => {
 		const server = createFakePqServer();
 		const { keys } = await ownerOn(server);
 		const vo = contextOn(server, keys);
 		await vo.storage.patchSlot(ORIGINS_SLOT, {});
-		server.fault(storageIngest, 'before-commit');
+		server.fault(isIngestOf('user_storage'), 'before-commit');
 		const first = await createOrigin(vo, { name: 'Cafe' });
 		expect(first).toMatchObject({ kind: 'incomplete', completed: [], failed: 'keys', reason: { kind: 'unknown' } });
 		const originHash = (first as { originHash: string | null }).originHash;
@@ -123,7 +118,7 @@ describe('venue creation', () => {
 		const resumed = await resumeOrigin(contextOn(server, keys), originHash!, { name: 'Cafe' });
 		expect(resumed).toMatchObject({ kind: 'incomplete', originHash, completed: [], failed: 'keys', reason: { kind: 'absent' } });
 		expect(server.tables.get('user_cards')!.has(originHash!)).toBe(false);
-		expect(ingestsOf(server, 'user_cards')).toHaveLength(1);
+		expect(server.ingestsOf('user_cards')).toHaveLength(1);
 	});
 
 	it('keys committed but the answer lost: the same V is resumed after a reload, from the hash the caller kept', async () => {
@@ -131,7 +126,7 @@ describe('venue creation', () => {
 		const { keys } = await ownerOn(server);
 		const vo = contextOn(server, keys);
 		await vo.storage.patchSlot(ORIGINS_SLOT, {});
-		server.fault(storageIngest, 'after-commit');
+		server.fault(isIngestOf('user_storage'), 'after-commit');
 		const first = await createOrigin(vo, { name: 'Cafe' });
 		expect(first).toMatchObject({ kind: 'incomplete', completed: [], failed: 'keys', reason: { kind: 'unknown' } });
 		const originHash = (first as { originHash: string | null }).originHash!;
@@ -142,7 +137,7 @@ describe('venue creation', () => {
 		const afterReload = contextOn(server, keys, createTransport({ baseUrl: 'https://fake.example/electric/v1', fetch: server.fetch }));
 		const finished = await resumeOrigin(afterReload, originHash, { name: 'Cafe' });
 		expect(finished).toMatchObject({ kind: 'created', originHash });
-		expect(ingestsOf(server, 'origins')).toHaveLength(1);
+		expect(server.ingestsOf('origins')).toHaveLength(1);
 		const slot = await afterReload.storage.readSlot<OriginsSlot>(ORIGINS_SLOT);
 		expect(slot.kind === 'found' && Object.keys(slot.value)).toEqual([originHash]);
 	});
@@ -152,7 +147,7 @@ describe('venue creation', () => {
 		const { keys } = await ownerOn(server);
 		const vo = contextOn(server, keys);
 		await vo.storage.patchSlot(ORIGINS_SLOT, {});
-		server.fault(storageIngest, 'after-commit');
+		server.fault(isIngestOf('user_storage'), 'after-commit');
 		await createOrigin(vo, { name: 'Cafe' });
 
 		const afterReload = contextOn(server, keys);
@@ -273,8 +268,6 @@ describe('venue updates and settings', () => {
 		expect(server.tables.get('origin_settings')!.get(`${originHash}|review_token_ttl_days`)).toMatchObject({ value: '30', deleted_flag: true });
 	});
 
-	const settingIngests = (server: FakePqServer) => ingestsOf(server, 'origin_settings').length;
-
 	it('ensureOriginSetting writes an absent or deleted setting as V, leaves an equal one, and keeps an explicit other value unless told not to', async () => {
 		const { server, vo, originHash } = await setup();
 		const venuePkey = String(server.tables.get('user_cards')!.get(originHash)!.sign_pkey);
@@ -284,13 +277,13 @@ describe('venue updates and settings', () => {
 		expect(created).toMatchObject({ kind: 'written', row: { key: 'review_access', value: 'invite_only', deleted_flag: false } });
 		expect(verifyRow('origin_settings', stored()!, venuePkey).status).toBe('ok');
 
-		const writes = settingIngests(server);
+		const writes = server.ingestsOf('origin_settings').length;
 		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'unchanged', row: { value: 'invite_only' } });
-		expect(settingIngests(server)).toBe(writes);
+		expect(server.ingestsOf('origin_settings').length).toBe(writes);
 
 		expect(await setOriginSetting(vo, originHash, 'review_access', 'open', { signer: 'owner', prover: 'owner' })).toMatchObject({ kind: 'written' });
-		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toEqual({ kind: 'kept', value: 'open', row: expect.objectContaining({ value: 'open' }) });
-		expect(settingIngests(server)).toBe(writes + 1);
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toEqual({ kind: 'kept', row: expect.objectContaining({ value: 'open' }) });
+		expect(server.ingestsOf('origin_settings').length).toBe(writes + 1);
 		expect(stored()).toMatchObject({ value: 'open' });
 
 		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only', { keepExplicit: false })).toMatchObject({ kind: 'written', row: { value: 'invite_only' } });
@@ -321,24 +314,42 @@ describe('venue updates and settings', () => {
 			return { ...vo, transport };
 		};
 		// Absent when read; our insert is answered `exists`.
-		expect(await ensureOriginSetting(racing('review_access', 'open'), originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'kept', value: 'open' });
+		expect(await ensureOriginSetting(racing('review_access', 'open'), originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'kept', row: { value: 'open' } });
 		expect(server.tables.get('origin_settings')!.get(`${originHash}|review_access`)).toMatchObject({ value: 'open' });
 
 		// Deleted when read; our update is answered `timestamp not newer`.
 		expect(await setOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
 		expect(await removeOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
-		const writes = settingIngests(server);
+		const writes = server.ingestsOf('origin_settings').length;
 		expect(await ensureOriginSetting(racing('review_token_ttl_days', '14'), originHash, 'review_token_ttl_days', '14')).toMatchObject({ kind: 'unchanged', row: { value: '14' } });
 		// The other device's write and our refused one, nothing after.
-		expect(settingIngests(server)).toBe(writes + 2);
+		expect(server.ingestsOf('origin_settings').length).toBe(writes + 2);
+	});
+
+	it('ensureOriginSetting needs V\'s keys only for a write: a device without them gets unchanged or kept, and no_venue_keys for a write', async () => {
+		const { server, vo, originHash } = await setup();
+		expect(await setOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
+		/** VO on a device whose User Storage holds no venue keys. */
+		const keyless: Pick<Transport, 'readShapeOnce' | 'ingest'> = {
+			readShapeOnce: async (table, where, opts) => (table === 'user_storage' ? { kind: 'rows', rows: [] } : server.transport.readShapeOnce(table, where, opts)),
+			ingest: server.transport.ingest,
+		};
+		const device: OriginContext = { ...vo, storage: createUserStorage({ transport: keyless, owner: vo.owner }) };
+		const writes = server.ingestsOf('origin_settings').length;
+		expect(await ensureOriginSetting(device, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'unchanged', row: { value: 'invite_only' } });
+		expect(await ensureOriginSetting(device, originHash, 'review_access', 'open')).toMatchObject({ kind: 'kept', row: { value: 'invite_only' } });
+		expect(await ensureOriginSetting(device, originHash, 'review_access', 'open', { keepExplicit: false })).toEqual({ kind: 'no_venue_keys' });
+		expect(await ensureOriginSetting(device, originHash, 'review_token_ttl_days', '7')).toEqual({ kind: 'no_venue_keys' });
+		expect(server.ingestsOf('origin_settings').length).toBe(writes);
 	});
 
 	it('readOriginSetting reads a setting verified against V\'s card or the owner, and refuses one signed by anyone else', async () => {
-		const { server, vo, originHash, venue } = await setup();
+		const { server, vo, originHash } = await setup();
 		expect(await readOriginSetting(vo, originHash, 'review_access')).toEqual({ kind: 'absent' });
 		expect(await setOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
 		expect(await readOriginSetting(vo, originHash, 'review_access')).toMatchObject({ kind: 'found', row: { value: 'invite_only', deleted_flag: false } });
-		expect(await readOriginSetting(vo, originHash, 'review_access', { venueSignPkey: venue.signPkey })).toMatchObject({ kind: 'found' });
+		expect(await setOriginSetting(vo, originHash, 'review_access', 'open', { signer: 'owner', prover: 'owner' })).toMatchObject({ kind: 'written' });
+		expect(await readOriginSetting(vo, originHash, 'review_access')).toMatchObject({ kind: 'found', row: { value: 'open' } });
 
 		const at = `${originHash}|review_access`;
 		const stranger = openIdentity(generateIdentityKeys());

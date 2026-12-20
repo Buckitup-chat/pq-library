@@ -1,7 +1,7 @@
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
 import { createTransport, type Mutation } from '@buckitup/pq-client/transport';
-import { SIGNABLE, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
+import { SIGNABLE, toBase64Url, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
 import { userHashOf, verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -10,6 +10,13 @@ type Row = Record<string, unknown>;
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
 	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 const text = (status: number, body: string) => new Response(body, { status, headers: { 'content-type': 'text/plain' } });
+
+/** A review write token nonce as chat makes them (ReviewBot.TokenCreator.generate_nonce): 24 random bytes, base64url unpadded. */
+export const writeNonce = (): string => toBase64Url(randomBytes(24));
+
+/** A request predicate for hold/fault: an /ingest carrying a row of `relation`. */
+export const isIngestOf = (relation: string) => (path: string, body: Row | null): boolean =>
+	path === '/ingest' && Array.isArray(body?.mutations) && body.mutations.some((m: Mutation) => (m.syncMetadata as Row | undefined)?.relation === relation);
 
 const KEYS: Record<string, string[]> = {
 	user_cards: ['user_hash'],
@@ -89,6 +96,8 @@ export interface FakePqServer {
 	invite(originHash: string, authorHash: string): void;
 	/** A review write token bound to the author by the origin's bot, with its live bind vouch; returns the nonce. */
 	bindReviewToken(originHash: string, authorHash: string): string;
+	/** The /ingest requests carrying a row of `relation` (isIngestOf), in order. */
+	ingestsOf(relation: string): FakePqServer['requests'];
 	rows(table: string): Row[];
 	fetch: typeof fetch;
 }
@@ -302,9 +311,8 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const stored: Row = {};
 		for (const field of [...Object.keys(SIGNABLE[relation]), 'sign_b64', ...(row.sign_hash !== undefined ? ['sign_hash'] : [])]) stored[field] = row[field];
 		table.set(key, stored);
-		// Review.Validation.link_token_if_nonce: in the insert's transaction, only a token not linked yet.
-		const token = relation === 'review' && type === 'insert' && nonce !== null ? reviewTokens.get(nonce) : undefined;
-		if (token && token.reviewHash === null) token.reviewHash = String(row.review_hash);
+		// Review.Validation.link_token_if_nonce, in the insert's transaction: the gate passed only a live, unused token.
+		if (relation === 'review' && type === 'insert' && nonce !== null) reviewTokens.get(nonce)!.reviewHash = String(row.review_hash);
 		staged.push({ table: relation, key, operation: type === 'insert' ? 'insert' : 'update', value: stored });
 		return null;
 	};
@@ -458,13 +466,14 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 			invited.add(`${originHash}|${authorHash}`);
 		},
 		bindReviewToken(originHash, authorHash) {
-			const nonce = btoa(String.fromCharCode(...randomBytes(24))).replace(/\+/g, '-').replace(/\//g, '_');
+			const nonce = writeNonce();
 			reviewTokens.set(nonce, { userHash: authorHash, originHash, reviewHash: null, deleted: false, bindVouch: true });
 			return nonce;
 		},
 		deny(userHash) {
 			denied.add(userHash);
 		},
-		rows: (table) => [...(tables.get(table)?.values() ?? [])],
+		ingestsOf: (relation) => requests.filter((r) => isIngestOf(relation)(r.path, r.body)),
+		rows:(table) => [...(tables.get(table)?.values() ?? [])],
 	};
 }

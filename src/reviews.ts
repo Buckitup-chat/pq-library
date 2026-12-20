@@ -621,16 +621,11 @@ export const INVITE_REFUSALS: Readonly<Record<string, InviteRefusal>> = Object.f
 	'no bind vouch': 'nonce_rejected',
 });
 
-/**
- * Which origin-gate refusal a failed write is, or null for any other failure.
- * Takes a ReviewFailure (an incomplete write's `reason`), a write's
- * `{ kind: 'rejected', rejection }` or a WriteRejection.
- */
-export const inviteRefusalOf = (failure: ReviewFailure | WriteRejection | null | undefined): InviteRefusal | null => {
-	if (failure?.kind !== 'rejected') return null;
-	const rejection: WriteRejection = 'rejection' in failure ? failure.rejection : failure;
-	if (rejection.kind !== 'rejected') return null;
-	return Object.hasOwn(INVITE_REFUSALS, rejection.error) ? INVITE_REFUSALS[rejection.error] : null;
+/** Which origin-gate refusal a failure (an incomplete write's `reason`) is, or null for any other failure. */
+export const inviteRefusalOf = (failure: ReviewFailure | null | undefined): InviteRefusal | null => {
+	if (failure?.kind !== 'rejected' || failure.rejection.kind !== 'rejected') return null;
+	const { error } = failure.rejection;
+	return Object.hasOwn(INVITE_REFUSALS, error) ? INVITE_REFUSALS[error] : null;
 };
 
 // --- The review list key in User Storage ---
@@ -807,7 +802,7 @@ const writeRow = async (
 	const repeat =
 		outcome.rejection.kind === 'exists' ||
 		outcome.rejection.kind === 'stale_timestamp' ||
-		(relation === 'review' && type === 'insert' && inviteRefusalOf(outcome.rejection) !== null);
+		(relation === 'review' && type === 'insert' && inviteRefusalOf({ kind: 'rejected', rejection: outcome.rejection }) !== null);
 	if (!repeat) return outcome;
 	const stored = await readRows(ctx, relation, whereOf(relation, row));
 	if (stored.kind === 'rows' && stored.rows.some((r) => sameKey(relation, r, row) && r.sign_hash === row.sign_hash)) return { kind: 'written' };

@@ -114,8 +114,8 @@ without the nonce therefore finishes the write; a refusal of a review that is
 not on the server stays a refusal.
 
 **Refusals.** `inviteRefusalOf(reason)` maps an incomplete write's `reason`
-(or a `WriteRejection`) to the gate's answer, or `null` for any other
-failure. `INVITE_REFUSALS` is the list, the service's exact strings:
+to the gate's answer, or `null` for any other failure. `INVITE_REFUSALS` is
+the list, the service's exact strings:
 
 | Server text (HTTP 400) | `inviteRefusalOf` | What it means |
 | --- | --- | --- |

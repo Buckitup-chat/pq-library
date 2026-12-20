@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
 import { createTransport, checkResults, freshWhere, isWriteNonce, TransportError } from '@buckitup/pq-client/transport';
+import { writeNonce } from './helpers/fakePqServer';
 
 const keys = ml_dsa87.keygen(randomBytes(32));
 const sign = (m: Uint8Array) => ml_dsa87.sign(m, keys.secretKey);
@@ -84,8 +85,7 @@ describe('@buckitup/pq-client transport', () => {
 			return json(200, { txid: 1 });
 		});
 		const t = createTransport({ baseUrl: '/api', fetch: server.fetchImpl });
-		// 24 random bytes, base64url without padding: chat ReviewBot.TokenCreator.generate_nonce.
-		const nonce = btoa(String.fromCharCode(...randomBytes(24))).replace(/\+/g, '-').replace(/\//g, '_');
+		const nonce = writeNonce();
 		expect(nonce).toHaveLength(32);
 		expect(await t.ingest([{ type: 'insert' }], sign, { nonce })).toEqual({ kind: 'written', txid: 1 });
 		expect(await t.ingest([{ type: 'insert' }], sign)).toEqual({ kind: 'written', txid: 1 });

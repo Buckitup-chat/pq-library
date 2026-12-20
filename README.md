@@ -617,15 +617,8 @@ The handle in a `created` result and in `openOrigin` belongs to the caller,
 who closes it. `updateOrigin` signs as the owner by default; with
 `signer: 'venue'` it loads V and closes that handle when finished.
 `setOriginSetting` loads V and closes that handle when finished.
-`ensureOriginSetting(ctx, originHash, key, value, { keepExplicit = true })`
-sets a default without undoing a choice: an absent or deleted setting is
-written (signed and proved by V), an equal live value is left as it is
-(`unchanged`), and a different live value is `kept` (with `value`) unless
-`keepExplicit` is false. A write refused on a stale base (`exists`,
-`timestamp not newer`) is decided again on a fresh read, so a value another
-device set meanwhile is kept too. `readOriginSetting(ctx, originHash, key)`
-reads one setting verified against V's card or the owner (`found`, a deleted
-one with `deleted_flag`; `absent`, `unverified`, `unavailable`).
+`ensureOriginSetting` writes an absent or deleted setting as V, else answers
+`unchanged` or `kept` (unless `keepExplicit: false`); `readOriginSetting` reads one verified.
 The context's `storage` and `sessions` must belong to `owner`; anything else
 throws `TypeError`. In access mode `trust` pass the owner's read sessions as
 `sessions` (for `origins` and `origin_settings`) and to `createUserStorage`

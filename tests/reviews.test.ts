@@ -37,7 +37,7 @@ import {
 	type ReviewListRow,
 	type ReviewRow,
 } from '@buckitup/pq-client/reviews';
-import { createFakePqServer, type FakePqServer } from './helpers/fakePqServer';
+import { createFakePqServer, isIngestOf, type FakePqServer } from './helpers/fakePqServer';
 import { framed } from './helpers/signedFixtures';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -458,9 +458,6 @@ describe('a review in an invite_only venue', () => {
 		expect(await setOriginSetting(s.originCtx, s.originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
 		return s;
 	};
-	const isIngestOf = (relation: string) => (path: string, body: Record<string, unknown> | null) =>
-		path === '/ingest' && JSON.stringify(body).includes(`"relation":"${relation}"`);
-	const ingestsOf = (server: FakePqServer, relation: string) => server.requests.filter((r) => isIngestOf(relation)(r.path, r.body));
 	const nonceOf = (request: FakePqServer['requests'][number]) => (request.body?.auth as Record<string, unknown> | undefined)?.nonce;
 	/** The context over the server's transport, recording what each /ingest was answered. */
 	const answered = (server: FakePqServer, ctx: ReviewContext) => {
@@ -486,8 +483,8 @@ describe('a review in an invite_only venue', () => {
 
 		const result = await written(ctx, { originHash, rating: 4, text: 'Good' }, { nonce });
 		expect(server.reviewTokens.get(nonce)!.reviewHash).toBe(result.review.review_hash);
-		expect(ingestsOf(server, 'review').map(nonceOf)).toEqual([undefined, nonce]);
-		expect(ingestsOf(server, 'review_list').map(nonceOf)).toEqual([undefined]);
+		expect(server.ingestsOf('review').map(nonceOf)).toEqual([undefined, nonce]);
+		expect(server.ingestsOf('review_list').map(nonceOf)).toEqual([undefined]);
 		await expect(writeContactsReview(ctx, { originHash, rating: 4, text: 'x' }, { nonce: 'not a nonce' })).rejects.toThrow(TypeError);
 	});
 
@@ -556,7 +553,8 @@ describe('a review in an invite_only venue', () => {
 });
 
 describe('inviteRefusalOf', () => {
-	const rejected = (error: string): WriteRejection => ({ kind: 'rejected', error });
+	const rejected = (rejection: WriteRejection) => ({ kind: 'rejected' as const, rejection });
+	const refused = (error: string) => rejected({ kind: 'rejected', error });
 
 	it.each([
 		['nonce required', 'nonce_required'],
@@ -566,10 +564,9 @@ describe('inviteRefusalOf', () => {
 		['token not found', 'nonce_rejected'],
 		['token mismatch', 'nonce_rejected'],
 		['no bind vouch', 'nonce_rejected'],
-	])('%s → %s, as a WriteRejection and as a failure', (error, expected) => {
+	])('%s → %s', (error, expected) => {
 		expect(INVITE_REFUSALS[error]).toBe(expected);
-		expect(inviteRefusalOf(rejected(error))).toBe(expected);
-		expect(inviteRefusalOf({ kind: 'rejected', rejection: rejected(error) })).toBe(expected);
+		expect(inviteRefusalOf(refused(error))).toBe(expected);
 	});
 
 	it('is null for every other failure', () => {
@@ -578,12 +575,12 @@ describe('inviteRefusalOf', () => {
 			undefined,
 			{ kind: 'unknown' },
 			{ kind: 'unavailable' },
-			rejected('Invalid operation'),
-			rejected('Nonce required'),
-			rejected('toString'),
-			{ kind: 'bad_request', error: 'nonce required' },
-			{ kind: 'gate', error: 'not_in_trust_chain', maxDepth: 7 },
-			{ kind: 'rejected', rejection: { kind: 'exists', conflicted: false } },
+			refused('Invalid operation'),
+			refused('Nonce required'),
+			refused('toString'),
+			rejected({ kind: 'bad_request', error: 'nonce required' }),
+			rejected({ kind: 'gate', error: 'not_in_trust_chain', maxDepth: 7 }),
+			rejected({ kind: 'exists', conflicted: false }),
 		];
 		for (const failure of others) expect(inviteRefusalOf(failure)).toBeNull();
 	});
