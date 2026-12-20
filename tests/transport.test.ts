@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
-import { createTransport, checkResults, freshWhere, TransportError } from '@buckitup/pq-client/transport';
+import { createTransport, checkResults, freshWhere, isWriteNonce, TransportError } from '@buckitup/pq-client/transport';
 
 const keys = ml_dsa87.keygen(randomBytes(32));
 const sign = (m: Uint8Array) => ml_dsa87.sign(m, keys.secretKey);
@@ -74,6 +74,32 @@ describe('@buckitup/pq-client transport', () => {
 		const other = ml_dsa87.keygen(randomBytes(32));
 		const resp = await t.ingestEachResponse([], (m) => ml_dsa87.sign(m, other.secretKey));
 		expect(resp.status).toBe(401);
+	});
+
+	it('ingest puts a write nonce into auth next to the proof only when given, and refuses a malformed one before sending', async () => {
+		const bodies: Record<string, unknown>[] = [];
+		const server = fakeServer((path, body) => {
+			expect(path).toBe('/ingest');
+			bodies.push(body);
+			return json(200, { txid: 1 });
+		});
+		const t = createTransport({ baseUrl: '/api', fetch: server.fetchImpl });
+		// 24 random bytes, base64url without padding: chat ReviewBot.TokenCreator.generate_nonce.
+		const nonce = btoa(String.fromCharCode(...randomBytes(24))).replace(/\+/g, '-').replace(/\//g, '_');
+		expect(nonce).toHaveLength(32);
+		expect(await t.ingest([{ type: 'insert' }], sign, { nonce })).toEqual({ kind: 'written', txid: 1 });
+		expect(await t.ingest([{ type: 'insert' }], sign)).toEqual({ kind: 'written', txid: 1 });
+		expect(Object.keys(bodies[0].auth as object).sort()).toEqual(['challenge_id', 'nonce', 'signature']);
+		expect((bodies[0].auth as { nonce: string }).nonce).toBe(nonce);
+		expect(Object.keys(bodies[1].auth as object).sort()).toEqual(['challenge_id', 'signature']);
+		expect(isWriteNonce(nonce)).toBe(true);
+
+		const sent = server.seen.length;
+		for (const bad of ['', nonce.slice(1), `${nonce}=`, nonce.replace(/^./, '+'), `${nonce}A`, 7 as unknown as string]) {
+			expect(isWriteNonce(bad)).toBe(false);
+			await expect(t.ingest([{ type: 'insert' }], sign, { nonce: bad })).rejects.toBeInstanceOf(TypeError);
+		}
+		expect(server.seen.length).toBe(sent);
 	});
 
 	it('refuses per-row results that do not answer the request', () => {

@@ -291,13 +291,71 @@ export const checkOriginSetting = (key: string, value: string): void => {
 	}
 };
 
-const readSetting = async (ctx: OriginContext, originHash: string, key: string, venueSignPkey: Uint8Array): Promise<Read<OriginSettingRow>> => {
+const readSetting = async (ctx: OriginContext, originHash: string, key: string, venueSignPkey: string | Uint8Array | null): Promise<Read<OriginSettingRow>> => {
 	const res = await readOne(ctx, 'origin_settings', `origin_hash = '${originHash}' AND key = '${key.replace(/'/g, "''")}'`, (r) => r.origin_hash === originHash && r.key === key);
 	if (res.kind === 'unavailable') return res;
 	if (!res.row) return { kind: 'absent' };
-	const ok = verifyRow('origin_settings', res.row, venueSignPkey).status === 'ok' || verifyRow('origin_settings', res.row, ctx.owner.signPkey).status === 'ok';
+	const ok = (venueSignPkey !== null && verifyRow('origin_settings', res.row, venueSignPkey).status === 'ok') || verifyRow('origin_settings', res.row, ctx.owner.signPkey).status === 'ok';
 	if (!ok) return { kind: 'unverified', row: res.row };
 	return { kind: 'found', row: { ...(res.row as OriginSettingRow), deleted_flag: wireBool(res.row.deleted_flag), owner_timestamp: Number(res.row.owner_timestamp) } };
+};
+
+/**
+ * The origin's setting `key` as stored, verified: signed by the venue or by
+ * the owner. A deleted setting is `found` with `deleted_flag`. The venue's
+ * key comes from its verified card unless the caller passes `venueSignPkey`;
+ * without a card only the owner's signature verifies.
+ */
+export const readOriginSetting = async (
+	ctx: OriginContext,
+	originHash: string,
+	key: string,
+	{ venueSignPkey }: { venueSignPkey?: string | Uint8Array } = {},
+): Promise<Read<OriginSettingRow>> => {
+	if (venueSignPkey !== undefined) return readSetting(ctx, originHash, key, venueSignPkey);
+	const card = await readVenueCard(ctx, originHash);
+	if (card.kind === 'unavailable') return card;
+	return readSetting(ctx, originHash, key, card.kind === 'found' && card.row.sign_pkey ? card.row.sign_pkey : null);
+};
+
+type SettingPlan<R> = { write: string } | { done: R };
+
+/**
+ * Writes setting `key` as V's handle allows: each attempt reads the stored
+ * row, `plan` decides on it (a value to write, or an answer without a write),
+ * and a write refused on a stale base (`timestamp not newer`, `exists`) is
+ * decided again on a fresh read, within maxAttempts.
+ */
+const settleSetting = async <R>(
+	ctx: OriginContext,
+	venue: IdentityHandle,
+	originHash: string,
+	key: string,
+	{ signer, prover, deleted }: { signer: 'owner' | 'venue'; prover: 'owner' | 'venue'; deleted: boolean },
+	plan: (current: OriginSettingRow | null) => SettingPlan<R>,
+): Promise<OriginWrite<OriginSettingRow> | R> => {
+	const by = signer === 'owner' ? ctx.owner : venue;
+	const proof = prover === 'owner' ? ctx.owner : venue;
+	for (let attempt = 1; ; attempt++) {
+		const current = await readSetting(ctx, originHash, key, venue.signPkey);
+		if (current.kind === 'unverified' || current.kind === 'unavailable') return { kind: current.kind, detail: current };
+		const decided = plan(current.kind === 'found' ? current.row : null);
+		if ('done' in decided) return decided.done;
+		const insert = current.kind === 'absent';
+		if (insert && signer !== 'venue') throw new OriginSettingError(key, 'an origin setting is created signed by the origin itself');
+		const signed = by.signRow('origin_settings', {
+			origin_hash: originHash,
+			key,
+			value: decided.write,
+			deleted_flag: deleted,
+			owner_timestamp: Math.max(nowOf(ctx), insert ? 0 : current.row.owner_timestamp + 1),
+		});
+		const outcome = await tryIngest(ctx, [rowMutation('origin_settings', signed, insert ? 'insert' : 'update')], proof.sign);
+		if (outcome.kind === 'unknown') return { kind: 'unknown', detail: outcome.error };
+		if (outcome.kind === 'written') return { kind: 'written', row: signed as OriginSettingRow, txid: outcome.txid };
+		const retry = outcome.rejection.kind === 'stale_timestamp' || outcome.rejection.kind === 'exists';
+		if (!retry || attempt >= (ctx.maxAttempts ?? 3)) return { kind: 'rejected', rejection: outcome.rejection };
+	}
 };
 
 export const setOriginSetting = async (
@@ -311,26 +369,40 @@ export const setOriginSetting = async (
 	checkOriginSetting(key, value);
 	return withVenue(ctx, originHash, async (venue) => {
 		if (!venue) return { kind: 'no_venue_keys' };
-		const by = signer === 'owner' ? ctx.owner : venue;
-		const proof = prover === 'owner' ? ctx.owner : venue;
-		for (let attempt = 1; ; attempt++) {
-			const current = await readSetting(ctx, originHash, key, venue.signPkey);
-			if (current.kind === 'unverified' || current.kind === 'unavailable') return { kind: current.kind, detail: current };
-			const insert = current.kind === 'absent';
-			if (insert && signer !== 'venue') throw new OriginSettingError(key, 'an origin setting is created signed by the origin itself');
-			const signed = by.signRow('origin_settings', {
-				origin_hash: originHash,
-				key,
-				value,
-				deleted_flag: deleted,
-				owner_timestamp: Math.max(nowOf(ctx), insert ? 0 : current.row.owner_timestamp + 1),
-			});
-			const outcome = await tryIngest(ctx, [rowMutation('origin_settings', signed, insert ? 'insert' : 'update')], proof.sign);
-			if (outcome.kind === 'unknown') return { kind: 'unknown', detail: outcome.error };
-			if (outcome.kind === 'written') return { kind: 'written', row: signed as OriginSettingRow, txid: outcome.txid };
-			const retry = outcome.rejection.kind === 'stale_timestamp' || outcome.rejection.kind === 'exists';
-			if (!retry || attempt >= (ctx.maxAttempts ?? 3)) return { kind: 'rejected', rejection: outcome.rejection };
-		}
+		return settleSetting<never>(ctx, venue, originHash, key, { signer, prover, deleted }, () => ({ write: value }));
+	});
+};
+
+export type EnsureOriginSetting =
+	| OriginWrite<OriginSettingRow>
+	/** The stored live value is the one asked for: nothing written. */
+	| { kind: 'unchanged'; row: OriginSettingRow }
+	/** A live value someone set explicitly differs, and `keepExplicit` kept it: nothing written. */
+	| { kind: 'kept'; value: string; row: OriginSettingRow };
+
+/**
+ * Makes sure setting `key` has a value, without undoing someone's choice: an
+ * absent or deleted setting is written (signed and proved by the venue), an
+ * equal live value is left alone, and a different live value is kept unless
+ * `keepExplicit` is false. A write refused on a stale base is decided again
+ * on a fresh read, so a value another device set meanwhile is kept too.
+ */
+export const ensureOriginSetting = async (
+	ctx: OriginContext,
+	originHash: string,
+	key: string,
+	value: string,
+	{ keepExplicit = true }: { keepExplicit?: boolean } = {},
+): Promise<EnsureOriginSetting> => {
+	assertContext(ctx);
+	checkOriginSetting(key, value);
+	return withVenue(ctx, originHash, async (venue): Promise<EnsureOriginSetting> => {
+		if (!venue) return { kind: 'no_venue_keys' };
+		return settleSetting(ctx, venue, originHash, key, { signer: 'venue', prover: 'venue', deleted: false }, (current): SettingPlan<EnsureOriginSetting> => {
+			if (!current || current.deleted_flag) return { write: value };
+			if (current.value === value) return { done: { kind: 'unchanged', row: current } };
+			return keepExplicit ? { done: { kind: 'kept', value: current.value, row: current } } : { write: value };
+		});
 	});
 };
 

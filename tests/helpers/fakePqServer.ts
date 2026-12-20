@@ -60,6 +60,16 @@ export interface FakePqServerOptions {
 	liveWaitMs?: number;
 }
 
+export interface ReviewToken {
+	userHash: string | null;
+	originHash: string;
+	/** The review the token admitted (linked in that insert's transaction). */
+	reviewHash: string | null;
+	deleted: boolean;
+	/** The bind vouch `origins.<oh>.reviews.write.<nonce_hash>` from the bot to the author is live, and so is the bot's chain from the origin. */
+	bindVouch: boolean;
+}
+
 export interface FakePqServer {
 	transport: ReturnType<typeof createTransport>;
 	tables: Map<string, Map<string, Row>>;
@@ -69,6 +79,16 @@ export interface FakePqServer {
 	fault(match: (path: string, body: Row | null) => boolean, mode: FaultMode): void;
 	/** Refuse every write proved by this identity, as the access gate refuses one with no vouch chain. */
 	deny(userHash: string): void;
+	/**
+	 * The origin gate's view of review write tokens (chat review_write_tokens
+	 * and the bind vouch the token's bot issued), by plaintext nonce. Tests
+	 * may change a token to model it used, expired or unbound.
+	 */
+	reviewTokens: Map<string, ReviewToken>;
+	/** A direct vouch from the origin for review writing (`origins.<oh>.reviews.write.<x>`, not a token kind). */
+	invite(originHash: string, authorHash: string): void;
+	/** A review write token bound to the author by the origin's bot, with its live bind vouch; returns the nonce. */
+	bindReviewToken(originHash: string, authorHash: string): string;
 	rows(table: string): Row[];
 	fetch: typeof fetch;
 }
@@ -106,6 +126,42 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 	const holds: Array<{ match: (path: string, body: Row | null) => boolean; gate: Promise<void> }> = [];
 	const faults: Array<{ match: (path: string, body: Row | null) => boolean; mode: FaultMode }> = [];
 	const denied = new Set<string>();
+	const reviewTokens = new Map<string, ReviewToken>();
+	const invited = new Set<string>();
+
+	const reviewAccess = (originHash: unknown) => {
+		const setting = tables.get('origin_settings')!.get(`${originHash}|review_access`);
+		return setting && !wireBool(setting.deleted_flag) ? String(setting.value) : 'open';
+	};
+
+	/**
+	 * chat Review.OriginGate for a review insert, the vouch chains summed up as
+	 * invite() (a direct vouch) and a token's bindVouch: in invite_only the
+	 * author needs a direct vouch, a nonce or to be the origin, and one whose
+	 * only access is a token vouch gets `nonce required`; a nonce, in any
+	 * mode, must name a live, unused token bound to this author and origin.
+	 */
+	const reviewGate = (row: Row, nonce: string | null): Refusal | null => {
+		const origin = String(row.origin_hash);
+		const author = String(row.author_hash);
+		const access = reviewAccess(origin);
+		if (access !== 'open') {
+			if (access !== 'invite_only') return refuseText('not invited');
+			if (author !== origin && nonce === null && !invited.has(`${origin}|${author}`)) {
+				const tokenOnly = [...reviewTokens.values()].some((t) => t.bindVouch && t.userHash === author && t.originHash === origin);
+				return refuseText(tokenOnly ? 'nonce required' : 'not invited');
+			}
+		}
+		if (nonce === null) return null;
+		const token = reviewTokens.get(nonce);
+		if (!token) return refuseText('token not found');
+		if (token.reviewHash !== null) return refuseText('token already used');
+		if (token.deleted) return refuseText('token expired');
+		if (token.userHash !== author || token.originHash !== origin) return refuseText('token mismatch');
+		if (!token.bindVouch) return refuseText('no bind vouch');
+		return null;
+	};
+
 	const log: LogEntry[] = [];
 	const staged: Omit<LogEntry, 'seq'>[] = [];
 	const waiters = new Set<() => void>();
@@ -212,7 +268,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		}
 	};
 
-	const apply = (m: Mutation, challenge: string, signature: string): Refusal | null => {
+	const apply = (m: Mutation, challenge: string, signature: string, nonce: string | null): Refusal | null => {
 		const relation = String((m.syncMetadata as Row).relation);
 		const table = tables.get(relation);
 		if (!table) return refuseText(`unknown relation ${relation}`);
@@ -225,6 +281,10 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const prover = proverFor(relation, type, row, existing).find((pkey) => proves(challenge, signature, pkey));
 		if (!prover) return refuseText('Invalid operation');
 		if (denied.has(userHashOf(toBytes(prover)))) return refuse(403, { error: 'not_in_trust_chain', max_depth: 7 });
+		if (relation === 'review' && type === 'insert') {
+			const gated = reviewGate(row, nonce);
+			if (gated) return gated;
+		}
 		if (relation === 'origins' && type === 'update' && pendingReviews.has(String(row.origin_hash))) {
 			return refuseText('Cannot modify origin while reviews are pending moderation');
 		}
@@ -242,6 +302,9 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const stored: Row = {};
 		for (const field of [...Object.keys(SIGNABLE[relation]), 'sign_b64', ...(row.sign_hash !== undefined ? ['sign_hash'] : [])]) stored[field] = row[field];
 		table.set(key, stored);
+		// Review.Validation.link_token_if_nonce: in the insert's transaction, only a token not linked yet.
+		const token = relation === 'review' && type === 'insert' && nonce !== null ? reviewTokens.get(nonce) : undefined;
+		if (token && token.reviewHash === null) token.reviewHash = String(row.review_hash);
 		staged.push({ table: relation, key, operation: type === 'insert' ? 'insert' : 'update', value: stored });
 		return null;
 	};
@@ -338,12 +401,16 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const challenge = takeChallenge(auth);
 		if (!challenge) return json(401, { error: 'Invalid or expired challenge' });
 		const mutations = (body?.mutations ?? []) as Mutation[];
+		// IngestPop.context: a string `auth.nonce` holds for the whole request.
+		const nonce = typeof auth?.nonce === 'string' ? auth.nonce : null;
 		if (path === '/ingest') {
 			const snapshot = new Map([...tables].map(([t, m]) => [t, new Map(m)]));
+			const tokenSnapshot = [...reviewTokens.values()].map((t) => [t, { ...t }] as const);
 			for (const m of mutations) {
-				const refusal = apply(m, challenge, String(auth?.signature));
+				const refusal = apply(m, challenge, String(auth?.signature), nonce);
 				if (refusal) {
 					for (const [t, m2] of snapshot) tables.set(t, m2);
+					for (const [t, before] of tokenSnapshot) Object.assign(t, before);
 					staged.length = 0;
 					return refusal.response();
 				}
@@ -354,7 +421,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		}
 		if (path === '/ingest_each') {
 			const results = mutations.map((m, index) => {
-				const refusal = apply(m, challenge, String(auth?.signature));
+				const refusal = apply(m, challenge, String(auth?.signature), nonce);
 				commit();
 				if (!refusal) return { index, status: 'ok', txid: ++txid };
 				return 'status' in refusal.row ? { index, ...refusal.row } : { index, status: 'error', ...refusal.row };
@@ -385,6 +452,15 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		},
 		fault(match, mode) {
 			faults.push({ match, mode });
+		},
+		reviewTokens,
+		invite(originHash, authorHash) {
+			invited.add(`${originHash}|${authorHash}`);
+		},
+		bindReviewToken(originHash, authorHash) {
+			const nonce = btoa(String.fromCharCode(...randomBytes(24))).replace(/\+/g, '-').replace(/\//g, '_');
+			reviewTokens.set(nonce, { userHash: authorHash, originHash, reviewHash: null, deleted: false, bindVouch: true });
+			return nonce;
 		},
 		deny(userHash) {
 			denied.add(userHash);

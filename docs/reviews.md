@@ -9,7 +9,8 @@ part is in [`content`](../src/content.ts). The service contract is
 The module covers contacts-only reviews (`review.contacts_only_flag`): a
 review the author's contacts read and nobody else, the origin included. It
 never enters moderation. Public reviews and the moderation pipeline
-(candidates, rights, public passwords, write tokens) are not in the SDK.
+(candidates, rights, public passwords) are not in the SDK, nor is getting a
+write token; writing with one is ([invite_only venues](#writing-in-an-invite_only-venue)).
 
 ## Rows
 
@@ -27,10 +28,12 @@ never enters moderation. Public reviews and the moderation pipeline
   `f` or not at all.
 - The review is written before its list row: the service binds the list row
   to the review's author and origin. Each goes in a request of its own; a
-  repeat of a committed write (answered `exists` or `timestamp not newer`)
-  counts as written when the stored row carries the same `sign_hash`.
+  repeat of a committed write (answered `exists` or `timestamp not newer`;
+  for a review insert, any [origin gate](#writing-in-an-invite_only-venue)
+  refusal) counts as written when the stored row carries the same `sign_hash`.
 - The service requires the origin to exist; admission (`review_access`, write
-  tokens) is the same as for any review and is the application's concern.
+  tokens) is the same as for any review. Who may write where is the
+  application's concern; the SDK sends the nonce it is given.
 
 ## Content
 
@@ -67,7 +70,7 @@ The reading calls (`readReviewListKey`, `readContactReviews`) need only
 
 | Call | Writes |
 | --- | --- |
-| `writeContactsReview(ctx, { originHash, rating, text, place? })` | the list key first when the author has none (`listKeyCreated`), then the review and its list row |
+| `writeContactsReview(ctx, { originHash, rating, text, place? }, { nonce? })` | the list key first when the author has none (`listKeyCreated`), then the review and its list row |
 | `editReview(ctx, reviewHash, { rating, text, place? })` | a new revision: new content under the same review key, `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
 | `deleteReview(ctx, reviewHash)` | the review with `deleted_flag`, then the list row with `deleted_flag`; calling it again finishes an incomplete deletion |
 
@@ -78,6 +81,47 @@ review already.
 The builders (`buildContactsReview`, `buildReviewEdit`, `buildReviewDeletion`,
 `buildListKeyRotation`) sign rows and return mutations without a transport;
 `publishContactsReview` writes a built review.
+
+## Writing in an invite_only venue
+
+A venue with the origin setting `review_access = invite_only` admits a new
+review only from an author it invited (the service's `Review.OriginGate`):
+a direct vouch from the venue for review writing, or a review write token
+the venue's bot bound to the author. A token-bound author writes with the
+token's nonce:
+
+```ts
+const result = await writeContactsReview(ctx, { originHash, rating: 5, text: 'Great' }, { nonce });
+// or, with built rows: publishContactsReview(ctx, built, { nonce })
+```
+
+- The nonce is the bound token's, as the bot's bind answer or the `/r/<nonce>`
+  link gives it: 24 bytes, base64url without padding. Anything else throws
+  `TypeError` before a write (`isWriteNonce` in `transport` tells).
+- It goes as `auth.nonce` with the review insert only, never with the list
+  row (`transport.ingest(mutations, sign, { nonce })`). The server links the
+  token to the review in the insert's transaction, so a nonce admits one
+  review; in any mode a nonce that is sent must be valid.
+- Edits and deletions are updates: the gate does not apply, no nonce.
+
+**Retries.** The gate checks an insert before anything else, so the repeat of
+a review insert that was committed (its answer lost, or a resend of the
+`incomplete` result's rows after the list step failed) is refused by the gate:
+`token already used` with the spent nonce, `nonce required` without one.
+On any gate refusal of a review insert the SDK reads the stored review, and a
+row with the same `sign_hash` counts as written. Resending `built` with or
+without the nonce therefore finishes the write; a refusal of a review that is
+not on the server stays a refusal.
+
+**Refusals.** `inviteRefusalOf(reason)` maps an incomplete write's `reason`
+(or a `WriteRejection`) to the gate's answer, or `null` for any other
+failure. `INVITE_REFUSALS` is the list, the service's exact strings:
+
+| Server text (HTTP 400) | `inviteRefusalOf` | What it means |
+| --- | --- | --- |
+| `nonce required` | `nonce_required` | the author holds only token vouches: send the bound nonce |
+| `not invited` | `not_invited` | no invitation (or a bind chain from the venue that no longer holds) |
+| `token already used`, `token expired`, `token not found`, `token mismatch`, `no bind vouch` | `nonce_rejected` | the nonce is spent, expired, unknown, bound to another author or venue, or its bind vouch is gone: get a new token |
 
 ## The review list key
 

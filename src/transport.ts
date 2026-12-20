@@ -106,6 +106,29 @@ export interface RequestOptions {
 	timeoutMs?: number;
 }
 
+export interface IngestOptions extends RequestOptions {
+	/**
+	 * A review write token's nonce, sent as `auth.nonce` next to the key proof.
+	 * The server applies it to every row of the request: a venue in
+	 * `review_access = invite_only` admits a new review with the nonce of a
+	 * token its bot bound to the author.
+	 */
+	nonce?: string;
+}
+
+/**
+ * A review write token nonce as the service makes them: 24 random bytes,
+ * base64url without padding (chat ReviewBot.TokenCreator.generate_nonce).
+ */
+const WRITE_NONCE = /^[A-Za-z0-9_-]{32}$/;
+
+export const isWriteNonce = (value: unknown): value is string => typeof value === 'string' && WRITE_NONCE.test(value);
+
+/** Throws TypeError unless `value` is a write nonce (isWriteNonce). */
+export const assertWriteNonce = (value: unknown): void => {
+	if (!isWriteNonce(value)) throw new TypeError('ingest: a write nonce is 24 bytes, base64url without padding (32 characters)');
+};
+
 export interface Transport {
 	/** Absolute URL of a path under the base, for clients that need one (Electric's ShapeStream). */
 	url(path: string): string;
@@ -116,7 +139,8 @@ export interface Transport {
 	ingestEachResponse(mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<Response>;
 	/** POST /ingest_each with the per-row results checked against the request. */
 	ingestEach(mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<IngestEachOutcome>;
-	ingest(mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<IngestOutcome>;
+	/** POST /ingest, one transaction. `nonce` goes into `auth`; a malformed one throws TypeError before anything is sent. */
+	ingest(mutations: Mutation[], sign: Signer, opts?: IngestOptions): Promise<IngestOutcome>;
 	deviceIdentity(opts?: RequestOptions): Promise<DeviceIdentity>;
 	openReadSession(userHash: string, shape: string, sign: Signer, opts?: RequestOptions): Promise<ReadSessionOutcome>;
 	/** GET a shape's current rows once, with a bearer token when the caller has one. */
@@ -252,8 +276,10 @@ export function createTransport(options: TransportOptions): Transport {
 		return { challenge_id, signature: await proveChallenge(text, sign) };
 	};
 
-	const write = async (path: string, mutations: Mutation[], sign: Signer, opts?: RequestOptions): Promise<Response> => {
-		const auth = await prove(sign, opts);
+	const write = async (path: string, mutations: Mutation[], sign: Signer, opts?: RequestOptions, nonce?: string): Promise<Response> => {
+		if (nonce !== undefined) assertWriteNonce(nonce);
+		const proof = await prove(sign, opts);
+		const auth = nonce !== undefined ? { ...proof, nonce } : proof;
 		return send(path, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -325,7 +351,7 @@ export function createTransport(options: TransportOptions): Transport {
 		},
 
 		async ingest(mutations, sign, opts) {
-			const resp = await write('/ingest', mutations, sign, opts);
+			const resp = await write('/ingest', mutations, sign, opts, opts?.nonce);
 			const text = await resp.text();
 			const body = parseJson(text) as { txid?: unknown } | null;
 			if (resp.status >= 500) throw serverError(resp, '/ingest', body ?? text);

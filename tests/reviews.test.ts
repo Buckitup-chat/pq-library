@@ -1,13 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckitup/pq-client/identity';
 import { createUserStorage } from '@buckitup/pq-client/storage';
-import { createOrigin } from '@buckitup/pq-client/origins';
+import { createOrigin, setOriginSetting, type OriginContext } from '@buckitup/pq-client/origins';
 import { canonicalPayload, rowMutation, rowSignableFields, toBase64, toBase64Unpadded, verifyRow } from '@buckitup/pq-client/rows';
 import { decodeContent, encodeContent, previewText, quoteSnapshot } from '@buckitup/pq-client/content';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 import { sendMessage } from '@buckitup/pq-client/dialogSend';
 import { createCardCache, type CardCache, type CardRead } from '@buckitup/pq-client/cardCache';
-import type { Transport } from '@buckitup/pq-client/transport';
+import type { Transport, WriteRejection } from '@buckitup/pq-client/transport';
 import {
 	REVIEW_LIST_KEY_SLOT,
 	ReviewContentError,
@@ -16,7 +16,9 @@ import {
 	buildReviewEdit,
 	deleteReview,
 	editReview,
+	INVITE_REFUSALS,
 	groupReviewsByPlace,
+	inviteRefusalOf,
 	latestReviewListKey,
 	loadReviewListKey,
 	newReviewListKey,
@@ -37,6 +39,9 @@ import {
 } from '@buckitup/pq-client/reviews';
 import { createFakePqServer, type FakePqServer } from './helpers/fakePqServer';
 import { framed } from './helpers/signedFixtures';
+import fs from 'node:fs';
+import path from 'node:path';
+import { findChatRepo } from '../scripts/gen-pq-schema.mjs';
 
 const PLACE = { googlePlaceId: 'ChIJ_example', appPlaceId: 'p_1', name: 'Cafe', address: 'Main St 1' };
 
@@ -52,7 +57,8 @@ const cardOf = (identity: IdentityHandle) => identity.userCard({ name: 'x', owne
 const setup = async () => {
 	const server = createFakePqServer();
 	const owner = await userOn(server, 'Owner');
-	const created = await createOrigin({ transport: server.transport, owner, storage: createUserStorage({ transport: server.transport, owner }) }, { name: 'Cafe' });
+	const originCtx: OriginContext = { transport: server.transport, owner, storage: createUserStorage({ transport: server.transport, owner }) };
+	const created = await createOrigin(originCtx, { name: 'Cafe' });
 	if (created.kind !== 'created') throw new Error(`origin: ${JSON.stringify(created)}`);
 	const author = await userOn(server, 'Author');
 	const bob = await userOn(server, 'Bob');
@@ -64,11 +70,11 @@ const setup = async () => {
 		storage: createUserStorage({ transport: server.transport, owner: identity }),
 		now: () => ++clock,
 	});
-	return { server, originHash: created.originHash, author, bob, carol, ctx: ctxOf(author), ctxOf };
+	return { server, originHash: created.originHash, originCtx, author, bob, carol, ctx: ctxOf(author), ctxOf };
 };
 
-const written = async (ctx: ReviewContext, input: Parameters<typeof writeContactsReview>[1]) => {
-	const result = await writeContactsReview(ctx, input);
+const written = async (ctx: ReviewContext, input: Parameters<typeof writeContactsReview>[1], opts?: Parameters<typeof writeContactsReview>[2]) => {
+	const result = await writeContactsReview(ctx, input, opts);
 	if (result.kind !== 'published') throw new Error(`write: ${JSON.stringify(result)}`);
 	return result;
 };
@@ -443,6 +449,150 @@ describe('contacts-only reviews over the server', () => {
 		const read = await contactReads(ctx, author.userHash, rotated.key);
 		expect(read.rejected).toEqual([]);
 		expect(read.reviews.map((r) => r.text).sort()).toEqual(['Late', 'One']);
+	});
+});
+
+describe('a review in an invite_only venue', () => {
+	const inviteOnly = async () => {
+		const s = await setup();
+		expect(await setOriginSetting(s.originCtx, s.originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
+		return s;
+	};
+	const isIngestOf = (relation: string) => (path: string, body: Record<string, unknown> | null) =>
+		path === '/ingest' && JSON.stringify(body).includes(`"relation":"${relation}"`);
+	const ingestsOf = (server: FakePqServer, relation: string) => server.requests.filter((r) => isIngestOf(relation)(r.path, r.body));
+	const nonceOf = (request: FakePqServer['requests'][number]) => (request.body?.auth as Record<string, unknown> | undefined)?.nonce;
+	/** The context over the server's transport, recording what each /ingest was answered. */
+	const answered = (server: FakePqServer, ctx: ReviewContext) => {
+		const answers: unknown[] = [];
+		const transport: ReviewContext['transport'] = {
+			readShapeOnce: server.transport.readShapeOnce,
+			ingest: async (mutations, sign, opts) => {
+				const outcome = await server.transport.ingest(mutations, sign, opts);
+				answers.push(outcome);
+				return outcome;
+			},
+		};
+		return { ctx: { ...ctx, transport }, answers };
+	};
+	const refusedWith = (error: string) => ({ kind: 'rejected', rejection: { kind: 'rejected', error } });
+
+	it('admits a review with the nonce bound to the author, sent with the review insert only; without it the gate asks for it', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		const refused = await writeContactsReview(ctx, { originHash, rating: 4, text: 'x' });
+		expect(refused).toMatchObject({ kind: 'incomplete', completed: ['key'], failed: 'review', reason: refusedWith('nonce required') });
+		expect(inviteRefusalOf(refused.kind === 'incomplete' ? refused.reason : null)).toBe('nonce_required');
+
+		const result = await written(ctx, { originHash, rating: 4, text: 'Good' }, { nonce });
+		expect(server.reviewTokens.get(nonce)!.reviewHash).toBe(result.review.review_hash);
+		expect(ingestsOf(server, 'review').map(nonceOf)).toEqual([undefined, nonce]);
+		expect(ingestsOf(server, 'review_list').map(nonceOf)).toEqual([undefined]);
+		await expect(writeContactsReview(ctx, { originHash, rating: 4, text: 'x' }, { nonce: 'not a nonce' })).rejects.toThrow(TypeError);
+	});
+
+	it('refuses an author with no invitation and a nonce bound to someone else; an invited author and an edit need no nonce', async () => {
+		const { server, originHash, author, bob, ctx, ctxOf } = await inviteOnly();
+		const stranger = await writeContactsReview(ctxOf(bob), { originHash, rating: 1, text: 'x' });
+		expect(stranger).toMatchObject({ kind: 'incomplete', failed: 'review', reason: refusedWith('not invited') });
+		expect(inviteRefusalOf(stranger.kind === 'incomplete' ? stranger.reason : null)).toBe('not_invited');
+
+		const bobs = server.bindReviewToken(originHash, bob.userHash);
+		const mismatch = await writeContactsReview(ctx, { originHash, rating: 1, text: 'x' }, { nonce: bobs });
+		expect(mismatch).toMatchObject({ kind: 'incomplete', failed: 'review', reason: refusedWith('token mismatch') });
+		expect(inviteRefusalOf(mismatch.kind === 'incomplete' ? mismatch.reason : null)).toBe('nonce_rejected');
+
+		server.invite(originHash, author.userHash);
+		const first = await written(ctx, { originHash, rating: 3, text: 'Fine' });
+		// Updates pass the gate (OriginGate.check on :update is :ok).
+		expect(await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Better' })).toMatchObject({ kind: 'written' });
+	});
+
+	it('resends a review insert whose answer was lost with its spent nonce: `token already used`, and the stored row counts as written', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		server.fault(isIngestOf('review'), 'after-commit');
+		const lost = await writeContactsReview(ctx, { originHash, rating: 5, text: 'Lost answer' }, { nonce });
+		if (lost.kind !== 'incomplete' || !lost.built) throw new Error(`expected an incomplete write, got ${JSON.stringify(lost)}`);
+		expect(lost).toMatchObject({ failed: 'review', reason: { kind: 'unknown' } });
+		expect(server.reviewTokens.get(nonce)!.reviewHash).toBe(lost.built.review.review_hash);
+
+		const resend = answered(server, ctx);
+		expect(await publishContactsReview(resend.ctx, lost.built, { nonce })).toMatchObject({ kind: 'published' });
+		expect(resend.answers[0]).toMatchObject(refusedWith('token already used'));
+		expect(server.rows('review')).toHaveLength(1);
+		expect(server.rows('review_list')).toHaveLength(1);
+	});
+
+	it('resends after the list step failed: the review passes as stored, with the nonce (`token already used`) or without it (`nonce required`)', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		server.fault(isIngestOf('review_list'), 'before-commit');
+		const first = await writeContactsReview(ctx, { originHash, rating: 5, text: 'List failed' }, { nonce });
+		if (first.kind !== 'incomplete' || !first.built) throw new Error(`expected an incomplete write, got ${JSON.stringify(first)}`);
+		expect(first).toMatchObject({ completed: ['key', 'review'], failed: 'list' });
+
+		server.fault(isIngestOf('review_list'), 'before-commit');
+		const withNonce = answered(server, ctx);
+		expect(await publishContactsReview(withNonce.ctx, first.built, { nonce })).toMatchObject({ kind: 'incomplete', completed: ['review'], failed: 'list' });
+		expect(withNonce.answers[0]).toMatchObject(refusedWith('token already used'));
+
+		const without = answered(server, ctx);
+		expect(await publishContactsReview(without.ctx, first.built)).toMatchObject({ kind: 'published' });
+		expect(without.answers[0]).toMatchObject(refusedWith('nonce required'));
+		expect(server.rows('review')).toHaveLength(1);
+		expect(server.rows('review_list')).toHaveLength(1);
+	});
+
+	it('keeps a gate refusal of a review that is not stored: a nonce already spent on another review', async () => {
+		const { server, originHash, author, ctx } = await inviteOnly();
+		const nonce = server.bindReviewToken(originHash, author.userHash);
+		await written(ctx, { originHash, rating: 5, text: 'One' }, { nonce });
+		const second = await writeContactsReview(ctx, { originHash, rating: 4, text: 'Two' }, { nonce });
+		expect(second).toMatchObject({ kind: 'incomplete', failed: 'review', reason: refusedWith('token already used') });
+		expect(inviteRefusalOf(second.kind === 'incomplete' ? second.reason : null)).toBe('nonce_rejected');
+		expect(server.rows('review')).toHaveLength(1);
+	});
+});
+
+describe('inviteRefusalOf', () => {
+	const rejected = (error: string): WriteRejection => ({ kind: 'rejected', error });
+
+	it.each([
+		['nonce required', 'nonce_required'],
+		['not invited', 'not_invited'],
+		['token already used', 'nonce_rejected'],
+		['token expired', 'nonce_rejected'],
+		['token not found', 'nonce_rejected'],
+		['token mismatch', 'nonce_rejected'],
+		['no bind vouch', 'nonce_rejected'],
+	])('%s → %s, as a WriteRejection and as a failure', (error, expected) => {
+		expect(INVITE_REFUSALS[error]).toBe(expected);
+		expect(inviteRefusalOf(rejected(error))).toBe(expected);
+		expect(inviteRefusalOf({ kind: 'rejected', rejection: rejected(error) })).toBe(expected);
+	});
+
+	it('is null for every other failure', () => {
+		const others: Array<Parameters<typeof inviteRefusalOf>[0]> = [
+			null,
+			undefined,
+			{ kind: 'unknown' },
+			{ kind: 'unavailable' },
+			rejected('Invalid operation'),
+			rejected('Nonce required'),
+			rejected('toString'),
+			{ kind: 'bad_request', error: 'nonce required' },
+			{ kind: 'gate', error: 'not_in_trust_chain', maxDepth: 7 },
+			{ kind: 'rejected', rejection: { kind: 'exists', conflicted: false } },
+		];
+		for (const failure of others) expect(inviteRefusalOf(failure)).toBeNull();
+	});
+
+	const chatRepo = findChatRepo();
+	it.skipIf(!chatRepo)('names exactly the refusals of chat\'s Review.OriginGate', () => {
+		const gate = fs.readFileSync(path.join(chatRepo!, 'lib/chat/data/review/origin_gate.ex'), 'utf8');
+		const errors = [...gate.matchAll(/\{:error, "([^"]+)"\}/g)].map((m) => m[1]);
+		expect([...new Set(errors)].sort()).toEqual(Object.keys(INVITE_REFUSALS).sort());
 	});
 });
 

@@ -11,7 +11,19 @@ dist-tag.
 - `reviews`: contacts-only reviews: write, edit, delete, the review list
   key in User Storage, its delivery and rotation, reading a contact's
   reviews. See [Reviews](docs/reviews.md). An optional `cards` card cache in
-  the context.
+  the context. In a venue with `review_access = invite_only`,
+  `writeContactsReview` and `publishContactsReview` take `{ nonce }`, the
+  nonce of a review write token bound to the author, and send it with the
+  review insert only. A review insert refused by the origin gate is checked
+  against the stored row, so a resend after a lost answer or a failed list
+  step finishes. `inviteRefusalOf` and `INVITE_REFUSALS` classify the gate's
+  refusals (`nonce_required`, `not_invited`, `nonce_rejected`).
+- `transport`: `ingest(mutations, sign, { nonce })` sends `auth.nonce` next
+  to the key proof; `isWriteNonce` and `assertWriteNonce` check its format
+  (24 bytes, base64url without padding).
+- `origins`: `ensureOriginSetting` writes a setting that is absent or
+  deleted and keeps an explicit other value; `readOriginSetting` reads one
+  setting verified.
 - `content`: the `review_list_key` message part.
 - `rows` and `schema`: the `review` and `review_list` relations;
   `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).

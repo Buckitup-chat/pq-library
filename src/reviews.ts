@@ -24,7 +24,7 @@ import type { IdentityHandle } from './identity.js';
 import type { ReadSessions } from './readSessions.js';
 import { rowMutation, toBase64, toBase64Unpadded, toBase64Url, toBytes, verifyRow, wireBool, type RowMutation, type RowVerdict } from './rows.js';
 import type { JsonRecord, StorageRead, StorageWrite, UserStorage } from './storage.js';
-import type { Transport, WriteRejection } from './transport.js';
+import { assertWriteNonce, type IngestOptions, type Transport, type WriteRejection } from './transport.js';
 import type { DialogKeyRow, DialogMessageRow, ReviewListRow, ReviewRow, UserCardRow, UserStorageRow } from './types.js';
 import { verifyUserCard } from './verifyCard.js';
 
@@ -601,6 +601,38 @@ const failureOf = (outcome: Failed): ReviewFailure => {
 	return { kind: outcome.kind, detail: outcome };
 };
 
+export type InviteRefusal = 'nonce_required' | 'not_invited' | 'nonce_rejected';
+
+/**
+ * The origin gate's refusals of a new review (chat Review.OriginGate), as the
+ * server words them (HTTP 400, the text as the body): `nonce required` (the
+ * author holds only token vouches: send the bound nonce), `not invited` (no
+ * vouch chain, or an access mode the server does not know), and the refusals
+ * of a nonce (`nonce_rejected`: used, expired, unknown, bound to another
+ * author or origin, or its bind vouch gone).
+ */
+export const INVITE_REFUSALS: Readonly<Record<string, InviteRefusal>> = Object.freeze({
+	'nonce required': 'nonce_required',
+	'not invited': 'not_invited',
+	'token already used': 'nonce_rejected',
+	'token expired': 'nonce_rejected',
+	'token not found': 'nonce_rejected',
+	'token mismatch': 'nonce_rejected',
+	'no bind vouch': 'nonce_rejected',
+});
+
+/**
+ * Which origin-gate refusal a failed write is, or null for any other failure.
+ * Takes a ReviewFailure (an incomplete write's `reason`), a write's
+ * `{ kind: 'rejected', rejection }` or a WriteRejection.
+ */
+export const inviteRefusalOf = (failure: ReviewFailure | WriteRejection | null | undefined): InviteRefusal | null => {
+	if (failure?.kind !== 'rejected') return null;
+	const rejection: WriteRejection = 'rejection' in failure ? failure.rejection : failure;
+	if (rejection.kind !== 'rejected') return null;
+	return Object.hasOwn(INVITE_REFUSALS, rejection.error) ? INVITE_REFUSALS[rejection.error] : null;
+};
+
 // --- The review list key in User Storage ---
 
 /** The User Storage slot of the author's review list key (docs/storage-slots.md). */
@@ -738,9 +770,9 @@ const readRows = async (ctx: Pick<ReviewContext, 'transport' | 'sessions'>, tabl
 	}
 };
 
-const tryIngest = async (ctx: ReviewContext, mutations: RowMutation[]): Promise<Ingested> => {
+const tryIngest = async (ctx: ReviewContext, mutations: RowMutation[], opts?: IngestOptions): Promise<Ingested> => {
 	try {
-		return await ctx.transport.ingest(mutations, ctx.identity.sign);
+		return await ctx.transport.ingest(mutations, ctx.identity.sign, opts);
 	} catch (error) {
 		return { kind: 'unknown', error };
 	}
@@ -757,18 +789,26 @@ const sameKey = (relation: Relation, a: Record<string, unknown>, b: Record<strin
 /**
  * One signed row written. A repeat of a write that was committed after all
  * (its answer lost) is refused as `exists` or `stale_timestamp`; the stored
- * row then carries our sign_hash, and that counts as written.
+ * row then carries our sign_hash, and that counts as written. A review insert
+ * passes the origin gate before anything else, so its repeat is refused by
+ * the gate instead (`token already used` for the nonce it spent, `nonce
+ * required` without one): that too is checked against the stored row.
  */
 const writeRow = async (
 	ctx: ReviewContext,
 	relation: Relation,
 	row: ReviewRow | ReviewListRow,
 	type: 'insert' | 'update',
+	opts?: IngestOptions,
 ): Promise<{ kind: 'written' } | Exclude<Ingested, { kind: 'written' }>> => {
-	const outcome = await tryIngest(ctx, [rowMutation(relation, row, type)]);
+	const outcome = await tryIngest(ctx, [rowMutation(relation, row, type)], opts);
 	if (outcome.kind === 'written') return { kind: 'written' };
 	if (outcome.kind === 'unknown') return outcome;
-	if (outcome.rejection.kind !== 'exists' && outcome.rejection.kind !== 'stale_timestamp') return outcome;
+	const repeat =
+		outcome.rejection.kind === 'exists' ||
+		outcome.rejection.kind === 'stale_timestamp' ||
+		(relation === 'review' && type === 'insert' && inviteRefusalOf(outcome.rejection) !== null);
+	if (!repeat) return outcome;
 	const stored = await readRows(ctx, relation, whereOf(relation, row));
 	if (stored.kind === 'rows' && stored.rows.some((r) => sameKey(relation, r, row) && r.sign_hash === row.sign_hash)) return { kind: 'written' };
 	return outcome;
@@ -781,13 +821,27 @@ export type PublishReview =
 	/** Resend the same rows (`built`) to finish: a repeat of what was committed counts as written. */
 	| { kind: 'incomplete'; completed: ReviewStep[]; failed: ReviewStep; reason: ReviewFailure };
 
+export interface PublishOptions {
+	/**
+	 * The nonce of a review write token the venue's bot bound to the author: a
+	 * venue in `review_access = invite_only` admits a new review with it. Sent
+	 * with the review insert only, never with the list row.
+	 */
+	nonce?: string;
+}
+
 /** Writes a built review: the review first, then the author's list row, each in a request of its own. */
-export const publishContactsReview = async (ctx: ReviewContext, built: Pick<BuiltReview, 'review' | 'list'>): Promise<PublishReview> => {
+export const publishContactsReview = async (
+	ctx: ReviewContext,
+	built: Pick<BuiltReview, 'review' | 'list'>,
+	{ nonce }: PublishOptions = {},
+): Promise<PublishReview> => {
 	assertContext(ctx);
+	if (nonce !== undefined) assertWriteNonce(nonce);
 	if (built.review.author_hash !== ctx.identity.userHash || built.list.user_hash !== ctx.identity.userHash) {
 		throw new TypeError('reviews: the review belongs to another identity than the context');
 	}
-	const review = await writeRow(ctx, 'review', built.review, 'insert');
+	const review = await writeRow(ctx, 'review', built.review, 'insert', { nonce });
 	if (review.kind !== 'written') return { kind: 'incomplete', completed: [], failed: 'review', reason: failureOf(review) };
 	const list = await writeRow(ctx, 'review_list', built.list, 'insert');
 	if (list.kind !== 'written') return { kind: 'incomplete', completed: ['review'], failed: 'list', reason: failureOf(list) };
@@ -804,15 +858,20 @@ export type WriteContactsReview =
  * review and its list row. With `listKeyCreated` (on an incomplete write
  * too: the key is stored even when the review is not), send the new key to
  * the author's contacts (sendReviewListKey). An incomplete write carries the
- * built rows to resend.
+ * built rows to resend. `nonce` goes with the review insert (publishContactsReview).
  */
-export const writeContactsReview = async (ctx: ReviewContext, input: Omit<ContactsReviewInput, 'ownerTimestamp'>): Promise<WriteContactsReview> => {
+export const writeContactsReview = async (
+	ctx: ReviewContext,
+	input: Omit<ContactsReviewInput, 'ownerTimestamp'>,
+	opts: PublishOptions = {},
+): Promise<WriteContactsReview> => {
 	assertContext(ctx);
+	if (opts.nonce !== undefined) assertWriteNonce(opts.nonce);
 	const key = await ensureReviewListKey(ctx.storage, () => nowOf(ctx));
 	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key, listKeyCreated: false };
 	const listKeyCreated = key.kind === 'created';
 	const built = await buildContactsReview(ctx.identity, key.keys.key, { ...input, ownerTimestamp: nowOf(ctx) });
-	const published = await publishContactsReview(ctx, built);
+	const published = await publishContactsReview(ctx, built, opts);
 	if (published.kind === 'published') return { ...published, listKeyCreated };
 	return { ...published, completed: ['key', ...published.completed], listKeyCreated, built };
 };

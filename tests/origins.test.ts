@@ -8,6 +8,8 @@ import {
 	resumeOrigin,
 	setOriginSetting,
 	removeOriginSetting,
+	ensureOriginSetting,
+	readOriginSetting,
 	updateOrigin,
 	verifyOriginRow,
 	OriginSettingError,
@@ -269,6 +271,79 @@ describe('venue updates and settings', () => {
 		expect(await setOriginSetting(vo, originHash, 'review_token_ttl_days', '30', { signer: 'owner', prover: 'owner' })).toMatchObject({ kind: 'written', row: { value: '30' } });
 		expect(await removeOriginSetting(vo, originHash, 'review_token_ttl_days', '30')).toMatchObject({ kind: 'written', row: { deleted_flag: true } });
 		expect(server.tables.get('origin_settings')!.get(`${originHash}|review_token_ttl_days`)).toMatchObject({ value: '30', deleted_flag: true });
+	});
+
+	const settingIngests = (server: FakePqServer) => ingestsOf(server, 'origin_settings').length;
+
+	it('ensureOriginSetting writes an absent or deleted setting as V, leaves an equal one, and keeps an explicit other value unless told not to', async () => {
+		const { server, vo, originHash } = await setup();
+		const venuePkey = String(server.tables.get('user_cards')!.get(originHash)!.sign_pkey);
+		const stored = () => server.tables.get('origin_settings')!.get(`${originHash}|review_access`);
+
+		const created = await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only');
+		expect(created).toMatchObject({ kind: 'written', row: { key: 'review_access', value: 'invite_only', deleted_flag: false } });
+		expect(verifyRow('origin_settings', stored()!, venuePkey).status).toBe('ok');
+
+		const writes = settingIngests(server);
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'unchanged', row: { value: 'invite_only' } });
+		expect(settingIngests(server)).toBe(writes);
+
+		expect(await setOriginSetting(vo, originHash, 'review_access', 'open', { signer: 'owner', prover: 'owner' })).toMatchObject({ kind: 'written' });
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only')).toEqual({ kind: 'kept', value: 'open', row: expect.objectContaining({ value: 'open' }) });
+		expect(settingIngests(server)).toBe(writes + 1);
+		expect(stored()).toMatchObject({ value: 'open' });
+
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'invite_only', { keepExplicit: false })).toMatchObject({ kind: 'written', row: { value: 'invite_only' } });
+		expect(await removeOriginSetting(vo, originHash, 'review_access', 'open')).toMatchObject({ kind: 'written', row: { deleted_flag: true } });
+		// A tombstone counts as absent, even with the value asked for.
+		expect(await ensureOriginSetting(vo, originHash, 'review_access', 'open')).toMatchObject({ kind: 'written', row: { value: 'open', deleted_flag: false } });
+		expect(stored()).toMatchObject({ value: 'open', deleted_flag: false });
+		expect(verifyRow('origin_settings', stored()!, venuePkey).status).toBe('ok');
+
+		await expect(ensureOriginSetting(vo, originHash, 'review_access', 'everyone')).rejects.toBeInstanceOf(OriginSettingError);
+	});
+
+	it('ensureOriginSetting decides again after a stale write: a value another device set meanwhile is kept, an equal one left alone', async () => {
+		const { server, vo, originHash } = await setup();
+		/** VO's context, where another device writes `key` = `value` just before our first write of it reaches the server. */
+		const racing = (key: string, value: string): OriginContext => {
+			let raced = false;
+			const transport: Pick<Transport, 'readShapeOnce' | 'ingest'> = {
+				readShapeOnce: server.transport.readShapeOnce,
+				ingest: async (mutations, sign, opts) => {
+					if (!raced && JSON.stringify(mutations).includes(`"key":"${key}"`)) {
+						raced = true;
+						expect(await setOriginSetting(vo, originHash, key, value)).toMatchObject({ kind: 'written' });
+					}
+					return server.transport.ingest(mutations, sign, opts);
+				},
+			};
+			return { ...vo, transport };
+		};
+		// Absent when read; our insert is answered `exists`.
+		expect(await ensureOriginSetting(racing('review_access', 'open'), originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'kept', value: 'open' });
+		expect(server.tables.get('origin_settings')!.get(`${originHash}|review_access`)).toMatchObject({ value: 'open' });
+
+		// Deleted when read; our update is answered `timestamp not newer`.
+		expect(await setOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
+		expect(await removeOriginSetting(vo, originHash, 'review_token_ttl_days', '7')).toMatchObject({ kind: 'written' });
+		const writes = settingIngests(server);
+		expect(await ensureOriginSetting(racing('review_token_ttl_days', '14'), originHash, 'review_token_ttl_days', '14')).toMatchObject({ kind: 'unchanged', row: { value: '14' } });
+		// The other device's write and our refused one, nothing after.
+		expect(settingIngests(server)).toBe(writes + 2);
+	});
+
+	it('readOriginSetting reads a setting verified against V\'s card or the owner, and refuses one signed by anyone else', async () => {
+		const { server, vo, originHash, venue } = await setup();
+		expect(await readOriginSetting(vo, originHash, 'review_access')).toEqual({ kind: 'absent' });
+		expect(await setOriginSetting(vo, originHash, 'review_access', 'invite_only')).toMatchObject({ kind: 'written' });
+		expect(await readOriginSetting(vo, originHash, 'review_access')).toMatchObject({ kind: 'found', row: { value: 'invite_only', deleted_flag: false } });
+		expect(await readOriginSetting(vo, originHash, 'review_access', { venueSignPkey: venue.signPkey })).toMatchObject({ kind: 'found' });
+
+		const at = `${originHash}|review_access`;
+		const stranger = openIdentity(generateIdentityKeys());
+		server.tables.get('origin_settings')!.set(at, stranger.signRow('origin_settings', { ...server.tables.get('origin_settings')!.get(at)!, value: 'open', owner_timestamp: 1_999_999_999 }));
+		expect(await readOriginSetting(vo, originHash, 'review_access')).toMatchObject({ kind: 'unverified' });
 	});
 
 	it('a venue row with a forged owner certificate or another signer does not verify', async () => {

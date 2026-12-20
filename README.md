@@ -48,10 +48,10 @@ and touches no browser storage.
 | `storage` | User Storage slots: addressing, encryption, JSON merge, signed writes that a newer base refuses and that are then re-applied on it, the `origins` slot of venue keys |
 | `vouch` | `vouch_tokens` issue and retract, scopes |
 | `contactAccess` | a contact's device-storage access: initial grant after a verified QR confirmation, explicit grant and revoke as durable requests, confirmation through verified rows, the state a client shows |
-| `origins` | venue creation, resume and update, `origin_settings` |
+| `origins` | venue creation, resume and update, `origin_settings` (set, ensure a default, read) |
 | `personas` | identities an account derives from its own keys and an index: v2 with a seed of their own, v1 for existing personas |
 | `messaging` | two-party messaging on top of `dialogs`: identities kept in a passkey vault, verified cards, a live chat, a venue's inbox of guests, the owner's venues; sessions are observable stores for any UI |
-| `reviews` | contacts-only reviews: the author's review and list rows, edit and delete, the review list key in User Storage, its delivery and rotation, reading a contact's reviews verified and grouped by place |
+| `reviews` | contacts-only reviews: the author's review and list rows (with a write token's nonce in an invite_only venue), edit and delete, the review list key in User Storage, its delivery and rotation, reading a contact's reviews verified and grouped by place |
 | `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest |
 
 Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,
@@ -574,7 +574,7 @@ must be a URL origin in its serialized form: HTTPS, or HTTP for the host
 ### Venues
 
 ```ts
-import { createOrigin, resumeOrigin, openOrigin, readOrigin, updateOrigin, setOriginSetting } from '@buckitup/pq-client/origins';
+import { createOrigin, resumeOrigin, openOrigin, readOrigin, updateOrigin, setOriginSetting, ensureOriginSetting, readOriginSetting } from '@buckitup/pq-client/origins';
 import { createUserStorage, ORIGINS_SLOT } from '@buckitup/pq-client/storage';
 
 const ctx = { transport: server, owner, storage: createUserStorage({ transport: server, owner }) };
@@ -588,6 +588,7 @@ if (created.kind === 'incomplete' && created.originHash) {
 const venue = await openOrigin(ctxOnThatDevice, originHash); // venue.kind === 'found' → venue.identity acts as V
 await updateOrigin(ctx, originHash, { name: 'Cafe & Bar' });
 await setOriginSetting(ctx, originHash, 'review_access', 'invite_only');
+await ensureOriginSetting(ctx, originHash, 'review_token_ttl_days', '7'); // a default that keeps an explicit choice
 venue.kind === 'found' && venue.identity.close();
 ```
 
@@ -616,6 +617,15 @@ The handle in a `created` result and in `openOrigin` belongs to the caller,
 who closes it. `updateOrigin` signs as the owner by default; with
 `signer: 'venue'` it loads V and closes that handle when finished.
 `setOriginSetting` loads V and closes that handle when finished.
+`ensureOriginSetting(ctx, originHash, key, value, { keepExplicit = true })`
+sets a default without undoing a choice: an absent or deleted setting is
+written (signed and proved by V), an equal live value is left as it is
+(`unchanged`), and a different live value is `kept` (with `value`) unless
+`keepExplicit` is false. A write refused on a stale base (`exists`,
+`timestamp not newer`) is decided again on a fresh read, so a value another
+device set meanwhile is kept too. `readOriginSetting(ctx, originHash, key)`
+reads one setting verified against V's card or the owner (`found`, a deleted
+one with `deleted_flag`; `absent`, `unverified`, `unavailable`).
 The context's `storage` and `sessions` must belong to `owner`; anything else
 throws `TypeError`. In access mode `trust` pass the owner's read sessions as
 `sessions` (for `origins` and `origin_settings`) and to `createUserStorage`
@@ -724,7 +734,7 @@ to `subscribeShape` as `sessions`, and for `readShapeOnce` pass
 
 | Situation | What you get |
 |---|---|
-| Write refused | `{ kind: 'rejected', rejection }`; `rejection.kind`: `gate` (`not_in_trust_chain`: keep the write until the identity is vouched for), `stale_timestamp`, `missing_parent` (only `user_storage`'s parent foreign key), `exists` (with `conflicted`), `unique_conflict`, `pub_key_taken`, `validation`, `proof_rejected` (the challenge), `bad_request`, `rejected` (the server's text: `Invalid operation` for a proof by another identity than the row needs or an identity without a card, `dialog_key required before posting to dialog`, a self-reaction, pending moderation) |
+| Write refused | `{ kind: 'rejected', rejection }`; `rejection.kind`: `gate` (`not_in_trust_chain`: keep the write until the identity is vouched for), `stale_timestamp`, `missing_parent` (only `user_storage`'s parent foreign key), `exists` (with `conflicted`), `unique_conflict`, `pub_key_taken`, `validation`, `proof_rejected` (the challenge), `bad_request`, `rejected` (the server's text: `Invalid operation` for a proof by another identity than the row needs or an identity without a card, `dialog_key required before posting to dialog`, a self-reaction, pending moderation, the origin gate's refusals of a review: `reviews.inviteRefusalOf`) |
 | No answer, timeout, abort, 5xx, not the API's answer | `TransportError` with `kind` `network`, `timeout`, `aborted`, `http` (with `retryAfter`; a cross-origin page cannot read the header, so it is `null` there), `malformed` |
 | A write of `storage`, `origins`, `dialogs.ensureDialogKey` sent without an answer | `{ kind: 'unknown' }`: the write may have been committed; read before writing again |
 | Row read | `verifyRow` → `ok` or `invalid` with `missing_signature`, `missing_sign_hash`, `sign_hash_mismatch`, `missing_fields`, `bad_signature` |
