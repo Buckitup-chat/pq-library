@@ -1074,16 +1074,11 @@ export const readReviewListKey = async (ctx: ReaderContext, contactHash: string)
 	if (!isUserHash(contactHash)) throw new TypeError('reviews: the contact must be a user_hash');
 	const dialog = dialogHash(ctx.identity.userHash, contactHash);
 	const scope = `dialog_hash = ${quoted(dialog)} AND sender_hash = ${quoted(contactHash)}`;
-	// The three reads depend on the contact's hash alone and go out together
-	// (none of them throws). They are judged in the order of the steps that use
-	// them: the card, the dialog_keys row and the key it opens, the messages.
-	// When several fail, the first of these is reported, as if they had been
-	// read one by one.
-	const [card, keyRows, messageRows] = await Promise.all([
-		cardOrFailure(ctx, contactHash),
-		readRows(ctx, 'dialog_keys', scope),
-		readRows(ctx, 'dialog_messages', scope),
-	]);
+	// The card and the dialog_keys row go out together (neither read throws);
+	// a failed card read is reported before a failed dialog_keys read, as if
+	// they had been read one by one. The messages, a whole history, are read
+	// only once the row opened a key to read them with.
+	const [card, keyRows] = await Promise.all([cardOrFailure(ctx, contactHash), readRows(ctx, 'dialog_keys', scope)]);
 	if (card.kind !== 'found') return card;
 	if (keyRows.kind === 'unavailable') return keyRows;
 	const keyRow = keyRows.rows.find((r) => r.dialog_hash === dialog && r.sender_hash === contactHash);
@@ -1092,6 +1087,7 @@ export const readReviewListKey = async (ctx: ReaderContext, contactHash: string)
 	const peerKey = await reader.peerKey(contactHash, keyRow as unknown as DialogKeyRow, card.card);
 	if (peerKey.status === 'deleted') return { kind: 'absent' };
 	if (peerKey.status !== 'ok') return { kind: 'invalid', reason: peerKey.status === 'invalid' ? peerKey.reason : 'undecryptable' };
+	const messageRows = await readRows(ctx, 'dialog_messages', scope);
 	if (messageRows.kind === 'unavailable') return messageRows;
 	const newestFirst = (messageRows.rows as DialogMessageRow[])
 		.filter((row) => row.sender_hash === contactHash)

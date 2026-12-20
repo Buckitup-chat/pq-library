@@ -479,11 +479,12 @@ describe('a contact\'s reads', () => {
 		return { ...env, listKey: stored.keys.key };
 	};
 
-	it('go out together: the card, dialog_keys and dialog_messages for the key; the card and review_list for the reviews', async () => {
+	it('go out together: the card and dialog_keys for the key, then dialog_messages; the card and review_list for the reviews', async () => {
 		const { server, author, bob, ctxOf, listKey } = await delivered();
 		const keyReads = recording(server);
 		expect(await readReviewListKey({ ...ctxOf(bob), transport: keyReads.transport }, author.userHash)).toMatchObject({ kind: 'found', key: listKey });
-		expect(keyReads.together()).toEqual(['dialog_keys', 'dialog_messages', 'user_cards']);
+		expect(keyReads.together()).toEqual(['dialog_keys', 'user_cards']);
+		expect(keyReads.reads.at(-1)).toBe('dialog_messages');
 
 		const listReads = recording(server);
 		const read = await readContactReviews({ ...ctxOf(bob), transport: listReads.transport }, author.userHash, listKey);
@@ -505,6 +506,19 @@ describe('a contact\'s reads', () => {
 		const listWith = (failing: string[]) => failedWith(readContactReviews({ ...ctxOf(bob), transport: recording(server, failing).transport }, author.userHash, listKey));
 		expect(await listWith(['user_cards', 'review_list'])).toBe('user_cards failed');
 		expect(await listWith(['review_list'])).toBe('review_list failed');
+	});
+
+	it('skip the dialog history when there is no dialog_keys row or no card', async () => {
+		const { server, author, bob, carol, ctxOf } = await delivered();
+		const noRow = recording(server);
+		expect(await readReviewListKey({ ...ctxOf(carol), transport: noRow.transport }, author.userHash)).toEqual({ kind: 'absent' });
+		expect(noRow.reads).toContain('dialog_keys');
+		expect(noRow.reads).not.toContain('dialog_messages');
+		const noCard = recording(server);
+		const unknown = openIdentity(generateIdentityKeys()).userHash;
+		expect(await readReviewListKey({ ...ctxOf(bob), transport: noCard.transport }, unknown)).toMatchObject({ kind: 'no_card' });
+		expect(noCard.reads).toContain('user_cards');
+		expect(noCard.reads).not.toContain('dialog_messages');
 	});
 
 	it('read a card once with a card cache in the context, and on every call without one', async () => {
