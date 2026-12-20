@@ -57,7 +57,7 @@ The calls over a transport take a `ReviewContext`:
 | `identity` | the author, or the reader |
 | `storage` | the identity's own User Storage (the review list key) |
 | `sessions?` | read sessions of the identity, reopened on `read_session_required` |
-| `cards?` | a `CardCache` (`createCardCache`, or messaging's `cards`): every card read goes through it, so a found card is read once; absent and failed reads are retried, and a cached card is not re-read for as long as the cache lives (a card deleted later still counts as found, as in messaging). Without it each call reads the card from the server |
+| `cards?` | a `CardCache` (`createCardCache`, or messaging's `cards`) for every card read; without it each call reads the card from the server |
 | `now?`, `maxAttempts?` | the clock in seconds; retries of a stale write and rotation passes (3) |
 
 The reading calls (`readReviewListKey`, `readContactReviews`) need only
@@ -138,9 +138,9 @@ for each origin the list names, and opens them with `openContactReviews`:
 - the newest revision of each review counts; deleted reviews and deleted list
   rows are left out; review rows no list row names are ignored.
 
-The reads that depend only on the contact's hash go out together: the card,
-`dialog_keys` and `dialog_messages` in `readReviewListKey`; the card and
-`review_list` in `readContactReviews`. When several fail, the one reported is
+The reads that depend only on the contact's hash go out together: the card
+and `dialog_keys` in `readReviewListKey` (`dialog_messages` only once the row
+opened a key); the card and `review_list` in `readContactReviews`. When several fail, the one reported is
 the first in that order, the same as reading them one by one.
 
 `readReviewListKey` returns the contact's verified card with the key; pass it
