@@ -28,6 +28,12 @@ dist-tag.
 - `content`: the `review_list_key` message part.
 - `rows` and `schema`: the `review` and `review_list` relations;
   `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).
+### Fixed
+
+- `messaging`: `send` remembers the dialog key it saw or wrote for a pair
+  of identities, as an open chat does, and no longer reads `dialog_keys`
+  before every message. A note sent as several messages (words, then each
+  photo) made one extra read per message.
 
 ## [1.7.0] - 2026-12-19
 
