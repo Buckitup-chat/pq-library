@@ -4,6 +4,15 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [Unreleased]
+
+### Fixed
+
+- `messaging`: `send` remembers the dialog key it saw or wrote for a pair
+  of identities, as an open chat does, and no longer reads `dialog_keys`
+  before every message. A note sent as several messages (words, then each
+  photo) made one extra read per message.
+
 ## [1.7.0] - 2026-12-19
 
 ### Added

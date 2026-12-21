@@ -119,6 +119,32 @@ describe('venue messaging', () => {
 		expect(got!.parts).toEqual([{ kind: 'text', text: 'Service' }, photo]);
 	});
 
+	it('a note in several messages reads the dialog key once, and again after a failed send', async () => {
+		const { server, client } = messagingSetup();
+		let keyReads = 0;
+		let ingestDown = false;
+		const counting = failing(server, (url, method) => {
+			if (url.includes('table=dialog_keys') && method === 'GET') keyReads++;
+			return ingestDown && method === 'POST';
+		});
+		const owners = client();
+		const { originHash } = await ownerWithVenue(owners, 'Cafe Tres');
+		const guests = client(counting);
+		const guest = await start(guests, 'Ines');
+		for (const part of [{ kind: 'text' as const, text: 'The soup' }, image(btoa('one')), image(btoa('two'))]) {
+			expect((await guests.send(guest, originHash, [part])).kind).toBe('sent');
+		}
+		expect(keyReads).toBe(1);
+		expect(server.rows('dialog_messages')).toHaveLength(3);
+
+		// After a failed send the key is checked again.
+		ingestDown = true;
+		expect((await guests.send(guest, originHash, 'lost')).kind).toBe('unavailable');
+		ingestDown = false;
+		expect((await guests.send(guest, originHash, 'again')).kind).toBe('sent');
+		expect(keyReads).toBe(2);
+	});
+
 	it('a second device with the owner keys finds the venue in the origins slot and reads its inbox', async () => {
 		const { client } = messagingSetup();
 		const deviceA = client();
