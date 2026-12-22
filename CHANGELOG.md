@@ -13,26 +13,39 @@ dist-tag.
   `pq-vault-owner-<vaultId>` in the vault storage), so every BuckitUp
   frontend of an origin sees the same accounts. `readDeviceAccounts`,
   `rememberDeviceAccount`, `forgetDeviceAccount` and `renameDeviceAccount`
-  change the list under the Web Lock `pq-vaults-registry` and keep fields
+  change the list under BuckitUp's app's Web Lock `pq-restore`
+  (`DEVICE_ACCOUNTS_LOCK`; not reentrant: not to be called while holding
+  it) and keep fields
   they do not know; `readDeviceAccounts(storage, { visible: true })` reads
   the list as the app shows it, without failed restores. See
   [Accounts on this device](README.md#accounts-on-this-device).
 
 ### Changed
 
-- `messaging`: one BuckitUp account per browser. `prfVaultSource` lists the
-  vaults it makes on the device's list and takes off those it drops, and
-  `load()` lists a vault made by 1.7.0. A source with no vault of its own
-  opens the account already on the list for its `rpId` (option `pick`
-  chooses among several; an entry BuckitUp's app hides as a failed restore
-  is skipped), so `startIdentity` no longer makes a second account beside
-  the one BuckitUp's app or another frontend made. A source never destroys
-  an account it opened that way (its pointer is then JSON
-  `{"id":…,"adopted":true}`; a plain vault id is still read as before):
-  `clear()` forgets only its pointer, and `save()` / `create()` make their
-  vault beside it. A failed list write keeps the vault and the keys (`onDeviceListError`).
+- `messaging`: one BuckitUp account per browser. `prfVaultSource.create()`
+  lists the account it makes on the device's list; `save(keys)` (keys only,
+  no seed) never lists. A source with no account of its own opens the one
+  already on the list for its `rpId` (option `pick` chooses among several;
+  entries the app hides as failed restores, or locks the old way, are
+  skipped; one whose vault is gone or holds other keys is passed over), so
+  `startIdentity` no longer makes a second account beside the one
+  BuckitUp's app or another frontend made. A listed account is kept under
+  `storageKey` as JSON `{"user_hash":…}` and opened in the vault the list
+  names for it now (after a passkey change in the app, the new one); once
+  the list no longer has it, the source goes on without it and never lists
+  it again. A plain vault id (1.7.0, or `save()`) is read as before, and a
+  whole account in it that no app claims is listed on `load()`. A source
+  never destroys a listed account by default: `clear()` forgets only its
+  pointer, `save()` / `create()` make their vault beside it;
+  `clear({ deleteAccount: true })` drops the vault and the entry, for the
+  user's explicit decision only. A failed list write keeps the vault and the
+  keys (`onDeviceListError`) and is retried on the next `load()`.
   `IdentitySource.create` takes an optional `{ name }`, which
-  `startIdentity` passes.
+  `startIdentity` passes, and `IdentitySource.clear` an optional
+  `{ deleteAccount }`.
+- `messaging`: `prfVaultSource.has()` and `load()` without a vault id now
+  read the device's list, so they need libsodium (the `sodium` option or
+  `globalThis.sodium`) where 1.7.0's `has()` read localStorage only.
 
 ### Fixed
 

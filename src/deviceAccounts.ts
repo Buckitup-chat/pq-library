@@ -97,13 +97,20 @@ interface Locks {
 }
 
 /**
+ * The Web Lock BuckitUp's app holds while it changes accounts on the device
+ * (chat-frontend `withRestoreLock`: a restore and its undo, a passkey change,
+ * a master change). Changes of the list made here wait for those.
+ */
+export const DEVICE_ACCOUNTS_LOCK = 'pq-restore';
+
+/**
  * A change of the list: `change` says, from the list as read, what the list
  * becomes, or null for no change. Nothing is locked or written when the list
  * needs no change. Otherwise the change is made again on the list read under
- * the Web Lock named after the list (where the browser has Web Locks), so tabs
- * and workers of the origin do not lose each other's changes. BuckitUp's app
- * (chat-frontend) does not take the lock yet: a change it makes at the same
- * moment can still overwrite one made here.
+ * DEVICE_ACCOUNTS_LOCK (where the browser has Web Locks), so tabs and workers
+ * of the origin that take it do not lose each other's changes. The lock is
+ * not reentrant: code holding it (the app inside `withRestoreLock`) must not
+ * call these functions, or both wait forever.
  */
 const updateList = async (storage: DeviceAccountsStorage, change: (list: unknown[]) => unknown[] | null): Promise<void> => {
 	if (!change(await rawList(storage))) return;
@@ -112,7 +119,7 @@ const updateList = async (storage: DeviceAccountsStorage, change: (list: unknown
 		if (next) await storage.set(DEVICE_ACCOUNTS_KEY, next);
 	};
 	const locks = (globalThis as { navigator?: { locks?: Locks } }).navigator?.locks;
-	await (locks ? locks.request(DEVICE_ACCOUNTS_KEY, write) : write());
+	await (locks ? locks.request(DEVICE_ACCOUNTS_LOCK, write) : write());
 };
 
 export type DeviceAccountToRemember = {

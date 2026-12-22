@@ -337,10 +337,14 @@ vault (of `userHash` only, when given) and the vault's owner record.
 `readDeviceAccounts` returns the valid entries and never writes; with
 `{ visible: true }` it returns the list as BuckitUp's app shows it, without
 failed restores. A change that alters the list is made again on the list
-read under the Web Lock `pq-vaults-registry` where the browser has Web
-Locks; one that alters nothing writes and locks nothing. BuckitUp's app
-(chat-frontend) does not take that lock yet, so a change it makes at the
-same moment in another tab can still overwrite one made here. Each function
+read under the Web Lock `pq-restore` (`DEVICE_ACCOUNTS_LOCK`) where the
+browser has Web Locks; one that alters nothing writes and locks nothing.
+That is the lock BuckitUp's app holds while it changes accounts
+(`withRestoreLock`: a restore, a passkey change, a master change), so a
+change made here waits for those. The lock is not reentrant: code that holds
+it must not call these functions, or both wait forever. The app's own list
+writes do not yet read the list again under the lock, so one it makes at
+the same moment in another tab can still overwrite a change made here. Each function
 takes the storage as an optional argument (`get`, `set`, `remove`); the
 default, the vault storage, needs libsodium as `globalThis.sodium` like
 every vault call.
@@ -731,13 +735,24 @@ const thread = client.openChat(venue!, guestHash);
   second one. A guest and an owner on one site are that one account, or
   personas of it. `create({ name })` makes a whole account with its seed
   (`writeAccountKeys`) and lists it under `name` (`startIdentity` passes the
-  card's name); `save(keys)` keeps the given keys only. A source never
-  destroys an account it did not make: for an account it opened from the
-  list (its pointer under `storageKey` is JSON `{"id":…,"adopted":true}`;
-  one the source made is the vault id as is, as in 1.7.0), `clear` forgets
-  only the pointer, and `save` and `create` make their new vault beside it,
-  so the account stays on the device for BuckitUp's app. A vault the source
-  made, or one of 1.7.0, is replaced and dropped as before. `renameCard`
+  card's name); `save(keys)` keeps the given keys only and never lists them
+  (BuckitUp's app could not back such an account up). Under `storageKey` the
+  source keeps a listed account as JSON `{"user_hash":…}`, and `load()`
+  opens the vault the list names for it now, so it follows a passkey change
+  made in BuckitUp's app; when the list no longer has the account (the app
+  made another one the master, or removed it), `load()` goes on as a source
+  without one and never lists it again. A vault it made that is not listed
+  is kept as its id, as in 1.7.0; `load()` lists it when it holds a whole
+  account and no app claims it (no owner record). A source never destroys a
+  listed account by default: `clear()` forgets only the pointer, and
+  `save` and `create` make their new vault beside it.
+  `clear({ deleteAccount: true })` drops the account's vault and its entry:
+  the account is gone from this device, BuckitUp's app included, so call it
+  only on the user's explicit decision. A vault kept by id is replaced and
+  dropped as before. A listed account whose vault is gone or holds other
+  keys is passed over; a cancelled passkey prompt is the caller's.
+  `has()` and `load()` of a source without a vault id read the list, which
+  needs libsodium like every vault call. `renameCard`
   changes the card only; `renameDeviceAccount` changes the name on the list.
   A failed write of the list keeps the vault and the keys and is reported
   to `onDeviceListError`. `memorySource` lives in memory. `devLocalSource`

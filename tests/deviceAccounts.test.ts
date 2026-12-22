@@ -159,7 +159,7 @@ describe('device accounts', () => {
 		expect(await readDeviceAccounts(memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [account], [record.leftover('v')]: { userHash: 'h' } }))).toEqual([account]);
 	});
 
-	it('loses no account when several are added at once, under the Web Lock named after the list', async () => {
+	it("loses no account when several are added at once, under BuckitUp's app's Web Lock pq-restore", async () => {
 		const names = serialLocks();
 		const storage = memoryStorage();
 		const cards = [card(), card(), card()];
@@ -167,6 +167,6 @@ describe('device accounts', () => {
 		expect((await readDeviceAccounts(storage)).map((a) => a.user_hash).sort()).toEqual(cards.map((c) => c.user_hash).sort());
 		await renameDeviceAccount(cards[0].user_hash, 'Anna', storage);
 		await forgetDeviceAccount({ vaultId: 'v1' }, storage);
-		expect(names).toEqual(Array(5).fill(DEVICE_ACCOUNTS_KEY));
+		expect(names).toEqual(Array(5).fill('pq-restore'));
 	});
 });
