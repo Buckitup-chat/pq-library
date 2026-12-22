@@ -1,7 +1,7 @@
 import { bytesToHex } from '@noble/hashes/utils';
 import { generateAccount, wipeSeededAccount } from './accountSeed.js';
-import { forgetDeviceAccount, isFailedRestore, readDeviceAccounts, rememberDeviceAccount, type DeviceAccount } from './deviceAccounts.js';
-import { identityKeysFromSecrets, wipeIdentityKeys, type IdentityKeys } from './identity.js';
+import { forgetDeviceAccount, readDeviceAccounts, rememberDeviceAccount, type DeviceAccount } from './deviceAccounts.js';
+import { identityKeysFromSecrets, wipeIdentityKeys, type CardKeySource, type IdentityKeys } from './identity.js';
 import { toBase64 } from './signature.js';
 import {
 	PasskeyMismatchError,
@@ -15,6 +15,7 @@ import {
 	readIdentityKeys,
 	writeAccountKeys,
 	writeIdentityKeys,
+	vaultStorage,
 	type Credentials,
 	type PrfLockRecord,
 	type PrfVault,
@@ -42,9 +43,6 @@ export interface IdentitySource {
 }
 
 type KeyValueStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
-
-/** What the device's list derives an account's card fields from. */
-type CardKeys = Pick<IdentityKeys, 'signSkey' | 'signPkey' | 'cryptPkey' | 'contactPkey'>;
 
 /** Serialized secrets, the same encodings the `origins` slot uses. */
 export interface ExportedKeys {
@@ -89,16 +87,7 @@ export function memorySource(initial: IdentityKeys | null = null): IdentitySourc
 }
 
 export interface PrfVaultSourceOptions {
-	/**
-	 * Where this source remembers the id of its vault (the id is not secret).
-	 * A browser holds one BuckitUp account; a site's other identities are
-	 * personas of it, not vaults of their own. So a source with no id here
-	 * opens the account already on the device's list (deviceAccounts), made by
-	 * BuckitUp's app or another frontend of the origin, and remembers its id
-	 * once it opened; a guest and an owner on one site are the same account.
-	 * `<storageKey>:adopted` holds the id of a vault the source opened that
-	 * way rather than made, which the source never drops.
-	 */
+	/** Where this source keeps the id of its vault (not secret), and whether it made that vault or opened the device's account (see prfVaultSource). */
 	storageKey: string;
 	/** The passkey's name in the browser's passkey list, e.g. "YourTake guest". Also the account's name on the device's list when create() gets none. */
 	passkeyName: string;
@@ -114,10 +103,10 @@ export interface PrfVaultSourceOptions {
 	 */
 	sodium?: () => Promise<{ ready: Promise<unknown> }>;
 	/**
-	 * Which device account a source with no vault id of its own opens. Called
-	 * with the accounts on the device's list that a PRF passkey of this `rpId`
-	 * locks, in list order (at least one), less those BuckitUp's app hides as
-	 * failed restores (deviceAccounts `isFailedRestore`). Default: the first. null: none, and
+	 * Which device account a source with no vault of its own opens. Called with
+	 * the accounts on the device's list as BuckitUp's app shows it (no failed
+	 * restores) that a PRF passkey of this `rpId` locks, in list order (at least
+	 * one); return one of them. Default: the first. null: none, and
 	 * startIdentity creates a new account.
 	 */
 	pick?: (accounts: DeviceAccount[]) => DeviceAccount | null;
@@ -130,6 +119,24 @@ export interface PrfVaultSourceOptions {
 	onDeviceListError?: (error: unknown) => void;
 }
 
+/** What the source keeps under `storageKey`. */
+interface Pointer {
+	id: string;
+	/** Opened from the device's list, not made by the source. */
+	adopted: boolean;
+}
+
+const parsePointer = (raw: string | null): Pointer | null => {
+	if (raw === null) return null;
+	if (raw.startsWith('{')) {
+		try {
+			const { id, adopted } = JSON.parse(raw) as { id?: unknown; adopted?: unknown };
+			if (typeof id === 'string') return { id, adopted: adopted === true };
+		} catch { /* not JSON: a vault id */ }
+	}
+	return { id: raw, adopted: false };
+};
+
 /**
  * Secret keys in a PRF passkey vault (./vault), as BuckitUp's own app keeps
  * them: encrypted in IndexedDB with a key that only the passkey's PRF output
@@ -138,20 +145,23 @@ export interface PrfVaultSourceOptions {
  * holds the keys. Browsers or authenticators without PRF fail with
  * PrfUnsupportedError and keep what was stored.
  *
- * One account per browser. The source's vaults are on the device's list of
- * accounts (deviceAccounts), the one BuckitUp's app signs in from: a vault
- * it stores is added (named by create()'s `name`, else `passkeyName`), one it
+ * One account per browser: a site's other identities are personas of it, not
+ * vaults of their own. The source's vaults are on the device's list of
+ * accounts (deviceAccounts), the one BuckitUp's app signs in from: a vault it
+ * stores is added (named by create()'s `name`, else `passkeyName`), one it
  * drops is taken off, and load() adds a vault listed nowhere yet (made by
- * pq-client 1.7.0). A source with no vault id under `storageKey` opens the
- * account on that list (see `pick`): has() is true, load() opens it and
- * remembers its id. So startIdentity opens the device's account rather than
- * making a second one; create() called directly still makes a new one.
+ * pq-client 1.7.0). A source with nothing under `storageKey` opens the
+ * account on that list (see `pick`), made by BuckitUp's app or another
+ * frontend of the origin: has() is true, load() opens it and keeps its id. So
+ * startIdentity opens the device's account rather than making a second one,
+ * and a guest and an owner on one site are that one account; create() called
+ * directly still makes a new one.
  *
- * A source never destroys an account it did not make. For a vault it opened
- * from the list, clear() forgets only its id, and save() or create() make
- * their new vault beside it: the vault and its entry stay, for BuckitUp's
- * app. A vault the source made (or one of pq-client 1.7.0) it replaces and
- * drops as before.
+ * A source never destroys an account it did not make. Under `storageKey` it
+ * keeps the id of a vault it made as is (as 1.7.0 did), and one it opened
+ * from the list as JSON `{"id":…,"adopted":true}`. For an opened vault,
+ * clear() forgets only that pointer, and save() or create() make their new
+ * vault beside it: the vault and its entry stay, for BuckitUp's app.
  *
  * A remembered vault that is gone (site data cleared) fails load() with
  * VaultMissingError rather than starting a new identity unnoticed; clear()
@@ -176,9 +186,7 @@ export function prfVaultSource({
 	// Looked up on use: where the browser blocks site storage, touching it throws,
 	// and that belongs to the call (shown to the user), not to making the source.
 	const storage = () => givenStorage ?? globalThis.localStorage;
-	// The id of a vault opened from the device's list; it counts only while the pointer holds the same id.
-	const adoptedKey = `${storageKey}:adopted`;
-	const adopted = (vaultId: string) => storage().getItem(adoptedKey) === vaultId;
+	const pointer = () => parsePointer(storage().getItem(storageKey));
 	let sodiumReady: Promise<void> | undefined;
 	const requireSodium = async () => {
 		if ((globalThis as { sodium?: unknown }).sodium) return;
@@ -194,26 +202,41 @@ export function prfVaultSource({
 			}));
 	};
 	if (sodium) requireSodium().catch(() => {}); // a failure shows on the call that needs it
-	const list = async (change: () => Promise<unknown>) => {
+	const bestEffort = async (change: () => Promise<unknown>) => {
 		try {
 			await change();
 		} catch (e) {
 			try { onDeviceListError?.(e); } catch { /* the caller's handler */ }
 		}
 	};
-	const remember = (keys: CardKeys, vaultId: string, name: string, rename = true) =>
-		list(() => rememberDeviceAccount({ keys, vaultId, vaultLock: 'prf', name, rename }));
+	const remember = (keys: CardKeySource, vaultId: string, options: { name: string; rename?: boolean; replaces?: string }) =>
+		bestEffort(() => rememberDeviceAccount({ keys, vaultId, vaultLock: 'prf', ...options }));
 	const drop = async (vaultId: string, handle?: PrfVault) => {
 		const lock = await prfLockOf(vaultId);
 		await dropPrfVault(vaultId, handle);
 		if (lock) forgetUnusablePasskey(lock.credentialId, lock.rpId);
-		await list(() => forgetDeviceAccount({ vaultId }));
 	};
-	/** A new vault, filled by `write`, replaces the one this source made once it holds the keys; an adopted one stays. */
-	const store = async (write: (vault: PrfVault) => Promise<void>, keys: CardKeys, name?: string) => {
+	type Found = { account: DeviceAccount; lock: PrfLockRecord };
+	// has()'s find, which the load() after it (startIdentity) opens rather than looking again.
+	let found: Found | null = null;
+	/** The device account a source with no vault of its own opens. */
+	const findDeviceAccount = async (): Promise<Found | null> => {
 		await requireSodium();
-		const previous = storage().getItem(storageKey);
-		const previousAdopted = previous !== null && adopted(previous);
+		const accounts = (await readDeviceAccounts(await vaultStorage(), { visible: true })).filter((a) => a.vaultLock === 'prf');
+		const locks = await Promise.all(accounts.map((a) => prfLockOf(a.vaultId)));
+		const eligible = accounts.flatMap((account, i) => {
+			const lock = locks[i];
+			return lock && lock.rpId === rpId ? [{ account, lock }] : [];
+		});
+		if (!eligible.length) return null;
+		const chosen = pick(eligible.map(({ account }) => account));
+		return eligible.find(({ account }) => account === chosen) ?? null;
+	};
+	/** A new vault, filled by `write`, replaces the one this source made once it holds the keys; an opened one stays. */
+	const store = async (write: (vault: PrfVault) => Promise<void>, keys: CardKeySource, name?: string) => {
+		await requireSodium();
+		found = null;
+		const previous = pointer();
 		const { vault } = await createPrfVault({ name: passkeyName, credentials, rpId }).catch((e: unknown) => {
 			// The passkey exists by now; it can never open a vault.
 			if (e instanceof PrfUnsupportedError) forgetUnusablePasskey(e.credentialId, rpId);
@@ -227,10 +250,9 @@ export function prfVaultSource({
 			throw e;
 		}
 		vault.lock();
-		// A mark left behind names another vault than the pointer, so it no longer counts.
-		try { storage().removeItem(adoptedKey); } catch { /* stale, harmless */ }
-		await remember(keys, vault.id, name || passkeyName);
-		if (previous && !previousAdopted) await drop(previous);
+		const replaces = previous && !previous.adopted ? previous.id : undefined;
+		await remember(keys, vault.id, { name: name || passkeyName, replaces });
+		if (replaces) await drop(replaces);
 	};
 	const readKeys = async (vaultId: string, lock: PrfLockRecord, expected: { userHash?: string } = {}) => {
 		const vault = await openPrfVault(vaultId, lock, { credentials });
@@ -240,31 +262,18 @@ export function prfVaultSource({
 			vault.lock();
 		}
 	};
-	/** The device account a source with no vault of its own opens. */
-	const deviceAccount = async () => {
-		await requireSodium();
-		const eligible: Array<{ account: DeviceAccount; lock: PrfLockRecord }> = [];
-		for (const account of await readDeviceAccounts()) {
-			if (account.vaultLock !== 'prf') continue;
-			const lock = await prfLockOf(account.vaultId);
-			if (lock && lock.rpId === rpId && !(await isFailedRestore(account))) eligible.push({ account, lock });
-		}
-		if (!eligible.length) return null;
-		const chosen = pick(eligible.map(({ account }) => account));
-		return eligible.find(({ account }) => chosen && account.vaultId === chosen.vaultId && account.user_hash === chosen.user_hash) ?? null;
-	};
 	return {
 		load: async () => {
-			const vaultId = storage().getItem(storageKey);
-			if (!vaultId) {
-				const found = await deviceAccount();
-				if (!found) return null;
+			const own = pointer();
+			if (!own) {
+				const device = found ?? (await findDeviceAccount());
+				found = null;
+				if (!device) return null;
+				const { account, lock } = device;
 				// The vault must hold the account its entry names.
-				const keys = await readKeys(found.account.vaultId, found.lock, { userHash: found.account.user_hash });
+				const keys = await readKeys(account.vaultId, lock, { userHash: account.user_hash });
 				try {
-					// The mark first: a pointer without it would let clear() drop the account.
-					storage().setItem(adoptedKey, found.account.vaultId);
-					storage().setItem(storageKey, found.account.vaultId);
+					storage().setItem(storageKey, JSON.stringify({ id: account.vaultId, adopted: true }));
 				} catch (e) {
 					wipeIdentityKeys(keys);
 					throw e;
@@ -272,11 +281,11 @@ export function prfVaultSource({
 				return keys;
 			}
 			await requireSodium();
-			const lock = await prfLockOf(vaultId);
-			if (!lock) throw new VaultMissingError(vaultId);
-			const keys = await readKeys(vaultId, lock);
+			const lock = await prfLockOf(own.id);
+			if (!lock) throw new VaultMissingError(own.id);
+			const keys = await readKeys(own.id, lock);
 			// A vault listed nowhere (made by pq-client 1.7.0) is added; a listed one keeps its name.
-			await remember(keys, vaultId, passkeyName, false);
+			await remember(keys, own.id, { name: passkeyName, rename: false });
 			return keys;
 		},
 		save: (keys) => store((vault) => writeIdentityKeys(vault, keys), keys),
@@ -299,16 +308,20 @@ export function prfVaultSource({
 			}
 		},
 		clear: async () => {
-			const vaultId = storage().getItem(storageKey);
-			if (vaultId && !adopted(vaultId)) {
+			found = null;
+			const own = pointer();
+			if (own && !own.adopted) {
 				await requireSodium();
-				await drop(vaultId);
+				await drop(own.id);
+				await bestEffort(() => forgetDeviceAccount({ vaultId: own.id }));
 			}
-			// The pointer first: the mark must outlive it.
 			storage().removeItem(storageKey);
-			storage().removeItem(adoptedKey);
 		},
-		has: async () => storage().getItem(storageKey) !== null || (await deviceAccount()) !== null,
+		has: async () => {
+			if (storage().getItem(storageKey) !== null) return true;
+			found = await findDeviceAccount();
+			return found !== null;
+		},
 	};
 }
 

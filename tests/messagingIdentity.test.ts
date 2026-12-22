@@ -165,7 +165,7 @@ describe('prfVaultSource', () => {
 		await guest.save(g);
 		expect(await owner.has()).toBe(true);
 		expect(await userHashOf(owner.load())).toBe(openIdentity(g).userHash);
-		expect(storage.getItem('vm-owner')).toBe(storage.getItem('vm-guest'));
+		expect(JSON.parse(storage.getItem('vm-owner')!)).toEqual({ id: storage.getItem('vm-guest'), adopted: true });
 		expect(await deviceAccounts.readDeviceAccounts()).toHaveLength(1);
 	});
 
@@ -304,7 +304,13 @@ describe('prfVaultSource and the device list of accounts', () => {
 
 	const raw = () => vault.vaultStorage();
 	const listed = async () => (await raw()).get(deviceAccounts.DEVICE_ACCOUNTS_KEY);
-	const owner = async (vaultId: string) => (await raw()).get(`pq-vault-owner-${vaultId}`);
+	/** The records beside the list, by their literal keys: the format BuckitUp's app reads. */
+	const record = {
+		owner: (vaultId: string) => `pq-vault-owner-${vaultId}`,
+		leftover: (vaultId: string) => `pq-restore-leftover-${vaultId}`,
+		pending: (vaultId: string) => `pq-restore-pending-${vaultId}`,
+	};
+	const owner = async (vaultId: string) => (await raw()).get(record.owner(vaultId));
 	const vaultRows = async () => (await (await raw()).keys()).filter((k) => k.startsWith('local-vault-')).length;
 
 	/** An account made the way BuckitUp's app makes one (chat-frontend createUserVault). */
@@ -318,7 +324,7 @@ describe('prfVaultSource and the device list of accounts', () => {
 			const store = await raw();
 			const registry = ((await store.get(deviceAccounts.DEVICE_ACCOUNTS_KEY)) as unknown[] | undefined) ?? [];
 			await store.set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [...registry, entry]);
-			await store.set(`pq-vault-owner-${made.id}`, user_hash);
+			await store.set(record.owner(made.id), user_hash);
 			return entry;
 		} finally {
 			made.lock();
@@ -356,11 +362,20 @@ describe('prfVaultSource and the device list of accounts', () => {
 		const started = await client().startIdentity(source, { name: 'Guest' });
 		expect(started.created).toBe(false);
 		expect(started.identity.userHash).toBe(entry.user_hash);
-		expect(storage.getItem('vm-guest')).toBe(entry.vaultId);
+		// An opened vault is kept as such, so the source never drops it.
+		expect(JSON.parse(storage.getItem('vm-guest')!)).toEqual({ id: entry.vaultId, adopted: true });
 		expect(authenticator.calls.filter((c) => c === 'create')).toHaveLength(1); // the app's passkey only
 		expect(await vaultRows()).toBe(rows);
 		expect(await listed()).toEqual(before);
 		// The next visit opens it through the remembered id.
+		expect(await userHashOf(source.load())).toBe(entry.user_hash);
+	});
+
+	it('opens the account has() found without looking again (startIdentity: has, then load)', async () => {
+		const { source, credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		expect(await source.has()).toBe(true);
+		await resetDeviceList();
 		expect(await userHashOf(source.load())).toBe(entry.user_hash);
 	});
 
@@ -399,7 +414,7 @@ describe('prfVaultSource and the device list of accounts', () => {
 		const vaultId = storage.getItem('vm-guest')!;
 		const store = await raw();
 		await store.remove(deviceAccounts.DEVICE_ACCOUNTS_KEY);
-		await store.remove(`pq-vault-owner-${vaultId}`);
+		await store.remove(record.owner(vaultId));
 
 		expect(await userHashOf(source.load())).toBe(openIdentity(keys).userHash);
 		const [entry] = (await listed()) as deviceAccounts.DeviceAccount[];
@@ -449,14 +464,17 @@ describe('prfVaultSource and the device list of accounts', () => {
 	});
 
 	it('keeps the vault and the keys when the list cannot be written', async () => {
-		const failure = new Error('list locked');
-		vi.stubGlobal('navigator', { ...globalThis.navigator, locks: { request: () => Promise.reject(failure) } });
+		const failure = new Error('quota');
+		const store = await raw();
+		const set = store.set;
+		const listWrite = vi.spyOn(store, 'set').mockImplementation((key, value) =>
+			key === deviceAccounts.DEVICE_ACCOUNTS_KEY ? Promise.reject(failure) : set(key, value));
 		const errors: unknown[] = [];
 		const { source } = vaultSource({ onDeviceListError: (e) => errors.push(e) });
 		const keys = await source.create!({ name: 'Anna' });
 		expect(errors).toEqual([failure]);
 		expect(await userHashOf(source.load())).toBe(openIdentity(keys).userHash);
-		vi.unstubAllGlobals();
+		listWrite.mockRestore();
 		await source.load();
 		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ user_hash: openIdentity(keys).userHash, name: 'Guest' }]);
 	});
@@ -495,7 +513,6 @@ describe('prfVaultSource and the device list of accounts', () => {
 		const made = await source.create!({ name: 'New' });
 		const mine = storage.getItem('vm-guest')!;
 		expect(mine).not.toBe(entry.vaultId);
-		expect(storage.getItem('vm-guest:adopted')).toBeNull();
 		expect(await vault.prfLockOf(entry.vaultId)).not.toBeNull();
 		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([
 			{ user_hash: entry.user_hash, vaultId: entry.vaultId, name: 'Anna' },
@@ -509,14 +526,24 @@ describe('prfVaultSource and the device list of accounts', () => {
 		expect(await deviceAccounts.readDeviceAccounts()).toHaveLength(1);
 	});
 
-	it('drops its own vault on clear() even beside a stale mark of an opened one', async () => {
-		const { source, storage } = vaultSource();
-		await source.save(generateIdentityKeys());
-		const mine = storage.getItem('vm-guest')!;
-		storage.setItem('vm-guest:adopted', 'another-vault'); // left by a removal that failed
-		await source.clear();
-		expect(await vault.prfLockOf(mine)).toBeNull();
-		expect([...storage.m.keys()]).toEqual([]);
+	it('keeps an opened vault\'s pointer across a reload, and reads a plain (1.7.0) pointer as a vault it made', async () => {
+		const { source, storage, credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		await source.load();
+		const reloaded = vaultSource({ storage, credentials }).source;
+		expect(await userHashOf(reloaded.load())).toBe(entry.user_hash);
+		await reloaded.clear();
+		expect(await vault.prfLockOf(entry.vaultId)).not.toBeNull();
+
+		const own = vaultSource({ credentials });
+		const keys = generateIdentityKeys();
+		await own.source.save(keys);
+		const vaultId = own.storage.getItem('vm-guest')!;
+		expect(vaultId).toMatch(/^[a-zA-Z0-9]+$/); // the vault id as is, as 1.7.0 kept it
+		const again = vaultSource({ storage: own.storage, credentials }).source;
+		expect(await userHashOf(again.load())).toBe(openIdentity(keys).userHash);
+		await again.clear();
+		expect(await vault.prfLockOf(vaultId)).toBeNull();
 	});
 
 	it('does not open an account BuckitUp\'s app hides as a failed restore', async () => {
@@ -524,16 +551,16 @@ describe('prfVaultSource and the device list of accounts', () => {
 		const entry = await appAccount(credentials);
 		const store = await raw();
 		const opens = async () => vaultSource({ credentials }).source.has();
-		await store.set(`pq-restore-leftover-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null });
+		await store.set(record.leftover(entry.vaultId), { userHash: entry.user_hash, replacedCard: null });
 		expect(await opens()).toBe(false);
-		await store.remove(`pq-restore-leftover-${entry.vaultId}`);
-		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null, failed: true });
+		await store.remove(record.leftover(entry.vaultId));
+		await store.set(record.pending(entry.vaultId), { userHash: entry.user_hash, replacedCard: null, failed: true });
 		expect(await opens()).toBe(false);
 		// A restore under way, or a mark of another account, does not hide it.
-		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null });
+		await store.set(record.pending(entry.vaultId), { userHash: entry.user_hash, replacedCard: null });
 		expect(await opens()).toBe(true);
-		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: 'someone-else', replacedCard: null, failed: true });
+		await store.set(record.pending(entry.vaultId), { userHash: 'someone-else', replacedCard: null, failed: true });
 		expect(await opens()).toBe(true);
-		await store.remove(`pq-restore-pending-${entry.vaultId}`);
+		await store.remove(record.pending(entry.vaultId));
 	});
 });

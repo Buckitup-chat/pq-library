@@ -194,8 +194,11 @@ export interface CardKeyFields {
 	contact_cert: string;
 }
 
+/** The keys a card's key fields and certificates are made from. */
+export type CardKeySource = Pick<IdentityKeys, 'signSkey' | 'signPkey' | 'cryptPkey' | 'contactPkey'>;
+
 export const cardKeyFields = (
-	keys: Pick<IdentityKeys, 'signSkey' | 'signPkey' | 'cryptPkey' | 'contactPkey'>,
+	keys: CardKeySource,
 ): CardKeyFields => ({
 	user_hash: userHashOf(keys.signPkey),
 	sign_pkey: toBase64(keys.signPkey),
@@ -206,7 +209,7 @@ export const cardKeyFields = (
 });
 
 export const unsignedUserCard = (
-	keys: Pick<IdentityKeys, 'signSkey' | 'signPkey' | 'cryptPkey' | 'contactPkey'>,
+	keys: CardKeySource,
 	{ name, ownerTimestamp, deleted = false }: UserCardInput,
 ): UserCardRow => {
 	if (!Number.isSafeInteger(ownerTimestamp) || ownerTimestamp <= 0) throw new Error('user card: owner_timestamp must be a positive integer');
@@ -221,7 +224,7 @@ export const unsignedUserCard = (
 };
 
 export const signedUserCard = (
-	keys: Pick<IdentityKeys, 'signSkey' | 'signPkey' | 'cryptPkey' | 'contactPkey'>,
+	keys: CardKeySource,
 	input: UserCardInput,
 ): UserCardRow & { sign_b64: string } => {
 	const row = signRow('user_cards', unsignedUserCard(keys, input), keys.signSkey);

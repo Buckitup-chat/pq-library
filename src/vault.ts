@@ -61,7 +61,7 @@ interface LofiVault {
 	lock(): unknown;
 }
 
-interface RawStorage {
+export interface RawStorage {
 	get(key: string): Promise<unknown>;
 	set(key: string, value: unknown): Promise<unknown>;
 	remove(key: string): Promise<unknown>;

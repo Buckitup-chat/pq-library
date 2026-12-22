@@ -2,31 +2,51 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	DEVICE_ACCOUNTS_KEY,
 	forgetDeviceAccount,
-	isFailedRestore,
 	readDeviceAccounts,
-	RESTORE_LEFTOVER_PREFIX,
-	RESTORE_PENDING_PREFIX,
 	rememberDeviceAccount,
 	renameDeviceAccount,
 	type DeviceAccountsStorage,
 } from '@buckitup/pq-client/deviceAccounts';
 import { cardKeyFields, generateIdentityKeys } from '@buckitup/pq-client/identity';
 
+/** The records beside the list, by their literal keys: the format BuckitUp's app reads. */
+const record = {
+	owner: (vaultId: string) => `pq-vault-owner-${vaultId}`,
+	leftover: (vaultId: string) => `pq-restore-leftover-${vaultId}`,
+	pending: (vaultId: string) => `pq-restore-pending-${vaultId}`,
+};
+
 /** The vault storage's calls over a Map; each call settles after a turn, as IndexedDB does. */
 const memoryStorage = (initial: Record<string, unknown> = {}) => {
 	const m = new Map<string, unknown>(Object.entries(initial));
 	const later = <T>(value: () => T) => new Promise<T>((resolve) => setTimeout(() => resolve(value())));
-	const storage: DeviceAccountsStorage & { m: Map<string, unknown>; sets: number } = {
+	const writes: string[] = [];
+	const storage: DeviceAccountsStorage & { m: Map<string, unknown>; writes: string[] } = {
 		m,
-		sets: 0,
+		writes,
 		get: (key) => later(() => structuredClone(m.get(key))),
 		set: (key, value) => later(() => {
-			storage.sets += 1;
+			writes.push(key);
 			m.set(key, structuredClone(value));
+			return true;
 		}),
 		remove: (key) => later(() => m.delete(key)),
 	};
 	return storage;
+};
+
+/** Web Locks as a browser grants them: one holder of a name at a time. */
+const serialLocks = () => {
+	const names: string[] = [];
+	let tail: Promise<unknown> = Promise.resolve();
+	const request = <T>(name: string, task: () => Promise<T>): Promise<T> => {
+		names.push(name);
+		const run = tail.then(task);
+		tail = run.catch(() => {});
+		return run;
+	};
+	vi.stubGlobal('navigator', { locks: { request } });
+	return names;
 };
 
 const card = () => cardKeyFields(generateIdentityKeys());
@@ -43,17 +63,30 @@ describe('device accounts', () => {
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([
 			{ user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'Anna', ...cardKeys, crypt_cert: expect.any(String), contact_cert: expect.any(String), userStorage: {} },
 		]);
-		expect(storage.m.get('pq-vault-owner-v1')).toBe(user_hash);
+		expect(storage.m.get(record.owner('v1'))).toBe(user_hash);
 	});
 
-	it('renames the entry of the same vault, keeps its name with rename: false, and writes nothing when nothing changes', async () => {
+	it('renames the entry of the same vault, keeps its name with rename: false, and neither locks nor writes when nothing changes', async () => {
+		const names = serialLocks();
 		const c = card();
-		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [{ user_hash: c.user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'Old', avatar: 'a.png' }], 'pq-vault-owner-v1': c.user_hash });
+		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [{ user_hash: c.user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'Old', avatar: 'a.png' }], [record.owner('v1')]: c.user_hash });
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf', name: 'New', rename: false }, storage)).kind).toBe('kept');
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage)).kind).toBe('kept');
-		expect(storage.sets).toBe(0);
+		expect(storage.writes).toEqual([]);
+		expect(names).toEqual([]); // nor locked
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf', name: 'New' }, storage)).kind).toBe('renamed');
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([{ user_hash: c.user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'New', avatar: 'a.png' }]);
+	});
+
+	it('swaps the entry of a replaced vault in one write of the list', async () => {
+		const [old, c] = [card(), card()];
+		const other = { user_hash: 'someone', vaultId: 'v0' };
+		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [other, { user_hash: old.user_hash, vaultId: 'v1' }], [record.owner('v1')]: old.user_hash });
+		expect((await rememberDeviceAccount({ card: c, vaultId: 'v2', vaultLock: 'prf', name: 'New', replaces: 'v1' }, storage)).kind).toBe('added');
+		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toMatchObject([other, { user_hash: c.user_hash, vaultId: 'v2', name: 'New' }]);
+		expect(storage.writes.filter((k) => k === DEVICE_ACCOUNTS_KEY)).toHaveLength(1);
+		expect(storage.m.has(record.owner('v1'))).toBe(false);
+		expect(storage.m.get(record.owner('v2'))).toBe(c.user_hash);
 	});
 
 	it('leaves the entry of the account in another vault as it is', async () => {
@@ -62,7 +95,7 @@ describe('device accounts', () => {
 		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [entry] });
 		const result = await rememberDeviceAccount({ card: c, vaultId: 'mine', vaultLock: 'prf', name: 'Guest' }, storage);
 		expect(result).toEqual({ kind: 'other_vault', account: entry });
-		expect(storage.sets).toBe(0);
+		expect(storage.writes).toEqual([]);
 		expect(await forgetDeviceAccount({ vaultId: 'mine', userHash: c.user_hash }, storage)).toBe(false);
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([entry]);
 	});
@@ -71,17 +104,17 @@ describe('device accounts', () => {
 		const [a, b] = [card(), card()];
 		const storage = memoryStorage({
 			[DEVICE_ACCOUNTS_KEY]: [{ user_hash: a.user_hash, vaultId: 'va' }, { user_hash: b.user_hash, vaultId: 'vb' }],
-			'pq-vault-owner-va': a.user_hash,
-			'pq-vault-owner-vb': b.user_hash,
+			[record.owner('va')]: a.user_hash,
+			[record.owner('vb')]: b.user_hash,
 		});
 		expect(await forgetDeviceAccount({ vaultId: 'vb', userHash: a.user_hash }, storage)).toBe(false);
-		expect(storage.m.get('pq-vault-owner-vb')).toBe(b.user_hash);
+		expect(storage.m.get(record.owner('vb'))).toBe(b.user_hash);
 		expect(await forgetDeviceAccount({ vaultId: 'va', userHash: a.user_hash }, storage)).toBe(true);
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([{ user_hash: b.user_hash, vaultId: 'vb' }]);
-		expect(storage.m.has('pq-vault-owner-va')).toBe(false);
+		expect(storage.m.has(record.owner('va'))).toBe(false);
 		expect(await forgetDeviceAccount({ vaultId: 'vb' }, storage)).toBe(true);
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([]);
-		expect(storage.m.has('pq-vault-owner-vb')).toBe(false);
+		expect(storage.m.has(record.owner('vb'))).toBe(false);
 	});
 
 	it('renames an entry and keeps the fields it does not know', async () => {
@@ -99,43 +132,41 @@ describe('device accounts', () => {
 		for (const garbled of ['text', { user_hash: 'h', vaultId: 'v' }, 42]) {
 			const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: garbled });
 			expect(await readDeviceAccounts(storage)).toEqual([]);
-			expect(storage.sets).toBe(0);
+			expect(storage.writes).toEqual([]);
 			expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual(garbled);
 		}
 		const valid = { user_hash: 'h', vaultId: 'v', name: 'Anna' };
 		expect(await readDeviceAccounts(memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [null, valid, { user_hash: 'h' }, { user_hash: 1, vaultId: 'v' }, [valid]] }))).toEqual([valid]);
 	});
 
-	it('tells a failed restore the way BuckitUp\'s app hides it', async () => {
+	it('reads the list as BuckitUp\'s app shows it, without failed restores', async () => {
 		const account = { user_hash: 'h', vaultId: 'v' };
-		const failed = (marks: Record<string, unknown>) => isFailedRestore(account, memoryStorage(marks));
-		expect(await failed({})).toBe(false);
-		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'h' } })).toBe(true);
-		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'other' } })).toBe(false);
-		expect(await failed({ [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h', failed: true } })).toBe(true);
-		expect(await failed({ [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h' } })).toBe(false);
+		const visible = async (marks: Record<string, unknown>) =>
+			(await readDeviceAccounts(memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [account], ...marks }), { visible: true })).length === 1;
+		expect(await visible({})).toBe(true);
+		expect(await visible({ [record.leftover('v')]: { userHash: 'h' } })).toBe(false);
+		expect(await visible({ [record.leftover('v')]: { userHash: 'other' } })).toBe(true);
+		expect(await visible({ [record.pending('v')]: { userHash: 'h', failed: true } })).toBe(false);
+		expect(await visible({ [record.pending('v')]: { userHash: 'h' } })).toBe(true);
 		// A leftover mark decides, as in the app, even beside a pending one.
-		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'other' }, [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h', failed: true } })).toBe(false);
-		const broken: DeviceAccountsStorage = { get: () => Promise.reject(new Error('idb')), set: async () => {}, remove: async () => {} };
-		expect(await isFailedRestore(account, broken)).toBe(false);
-		expect([RESTORE_LEFTOVER_PREFIX, RESTORE_PENDING_PREFIX]).toEqual(['pq-restore-leftover-', 'pq-restore-pending-']);
+		expect(await visible({ [record.leftover('v')]: { userHash: 'other' }, [record.pending('v')]: { userHash: 'h', failed: true } })).toBe(true);
+		// A mark that cannot be read counts as none.
+		const marksFail = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [account] });
+		const get = marksFail.get;
+		marksFail.get = (key) => (key === DEVICE_ACCOUNTS_KEY ? get(key) : Promise.reject(new Error('idb')));
+		expect(await readDeviceAccounts(marksFail, { visible: true })).toEqual([account]);
+		// Without `visible`, every entry.
+		expect(await readDeviceAccounts(memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [account], [record.leftover('v')]: { userHash: 'h' } }))).toEqual([account]);
 	});
 
-	it('loses no account when several are added at once', async () => {
+	it('loses no account when several are added at once, under the Web Lock named after the list', async () => {
+		const names = serialLocks();
 		const storage = memoryStorage();
 		const cards = [card(), card(), card()];
 		await Promise.all(cards.map((c, i) => rememberDeviceAccount({ card: c, vaultId: `v${i}`, vaultLock: 'prf' }, storage)));
 		expect((await readDeviceAccounts(storage)).map((a) => a.user_hash).sort()).toEqual(cards.map((c) => c.user_hash).sort());
-	});
-
-	it('changes the list under the Web Lock named after it', async () => {
-		const names: string[] = [];
-		vi.stubGlobal('navigator', { locks: { request: (name: string, task: () => Promise<unknown>) => (names.push(name), task()) } });
-		const storage = memoryStorage();
-		const c = card();
-		await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage);
-		await renameDeviceAccount(c.user_hash, 'Anna', storage);
+		await renameDeviceAccount(cards[0].user_hash, 'Anna', storage);
 		await forgetDeviceAccount({ vaultId: 'v1' }, storage);
-		expect(names).toEqual([DEVICE_ACCOUNTS_KEY, DEVICE_ACCOUNTS_KEY, DEVICE_ACCOUNTS_KEY]);
+		expect(names).toEqual(Array(5).fill(DEVICE_ACCOUNTS_KEY));
 	});
 });

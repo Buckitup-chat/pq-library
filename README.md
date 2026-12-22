@@ -319,29 +319,31 @@ keeps the list in this format:
   array reads as empty.
 - `pq-vault-owner-<vaultId>` (`vaultOwnerKey`): the `user_hash` the vault was
   made for.
-- `pq-restore-leftover-<vaultId>` (`RESTORE_LEFTOVER_PREFIX`) and
-  `pq-restore-pending-<vaultId>` (`RESTORE_PENDING_PREFIX`): BuckitUp's app's
+- `pq-restore-leftover-<vaultId>` and `pq-restore-pending-<vaultId>`: BuckitUp's app's
   marks of a restore into that vault, `{ userHash, replacedCard, failed? }`.
   An entry whose vault has a leftover mark, or a pending mark with `failed`,
   naming the entry's `user_hash` is a failed restore: the app hides it (and
-  shows `replacedCard` instead, if any), and no other frontend opens it
-  (`isFailedRestore`; a mark that cannot be read counts as none).
-  `readDeviceAccounts` still returns such entries.
+  shows `replacedCard` instead, if any), and no other frontend opens it. A
+  mark that cannot be read counts as none.
 
 `rememberDeviceAccount` adds an account's entry (its card fields from `card`,
 or derived from `keys`) and the owner record when absent. An entry of the
 same account and vault is only renamed (unless `rename: false`); one of the
 same account in another vault is left as it is and returned as
-`other_vault`. `forgetDeviceAccount` removes the entries that point to the
+`other_vault`. With `replaces: vaultId` it also takes the entries of the vault
+the new one replaces off the list in the same write, and that vault's owner
+record after. `forgetDeviceAccount` removes the entries that point to the
 vault (of `userHash` only, when given) and the vault's owner record.
-`readDeviceAccounts` returns the valid entries and never writes. Each change
-reads, changes and writes the list under the Web Lock `pq-vaults-registry`
-where the browser has Web Locks, otherwise one at a time within the JS
-realm. BuckitUp's app (chat-frontend) does not take that lock yet, so a
-change it makes at the same moment in another tab can still overwrite one
-made here. Each function takes the storage as an optional last argument
-(`get`, `set`, `remove`); the default, the vault storage, needs libsodium
-as `globalThis.sodium` like every vault call.
+`readDeviceAccounts` returns the valid entries and never writes; with
+`{ visible: true }` it returns the list as BuckitUp's app shows it, without
+failed restores. A change that alters the list is made again on the list
+read under the Web Lock `pq-vaults-registry` where the browser has Web
+Locks; one that alters nothing writes and locks nothing. BuckitUp's app
+(chat-frontend) does not take that lock yet, so a change it makes at the
+same moment in another tab can still overwrite one made here. Each function
+takes the storage as an optional argument (`get`, `set`, `remove`); the
+default, the vault storage, needs libsodium as `globalThis.sodium` like
+every vault call.
 
 ### A dialog
 
@@ -731,8 +733,9 @@ const thread = client.openChat(venue!, guestHash);
   (`writeAccountKeys`) and lists it under `name` (`startIdentity` passes the
   card's name); `save(keys)` keeps the given keys only. A source never
   destroys an account it did not make: for an account it opened from the
-  list (marked under `<storageKey>:adopted`), `clear` forgets only the
-  source's pointer, and `save` and `create` make their new vault beside it,
+  list (its pointer under `storageKey` is JSON `{"id":…,"adopted":true}`;
+  one the source made is the vault id as is, as in 1.7.0), `clear` forgets
+  only the pointer, and `save` and `create` make their new vault beside it,
   so the account stays on the device for BuckitUp's app. A vault the source
   made, or one of 1.7.0, is replaced and dropped as before. `renameCard`
   changes the card only; `renameDeviceAccount` changes the name on the list.
