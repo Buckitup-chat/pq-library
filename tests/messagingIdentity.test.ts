@@ -409,6 +409,11 @@ describe('prfVaultSource and the device list of accounts', () => {
 		await deviceAccounts.renameDeviceAccount(entry.user_hash, 'Anna');
 		await source.load();
 		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ name: 'Anna' }]);
+
+		// The source made it: clear() drops it as before.
+		await source.clear();
+		expect(await vault.prfLockOf(vaultId)).toBeNull();
+		expect(await listed()).toEqual([]);
 	});
 
 	it('swaps the entry when it replaces its vault, and removes it on clear', async () => {
@@ -467,5 +472,68 @@ describe('prfVaultSource and the device list of accounts', () => {
 		const list = (await listed()) as unknown[];
 		expect(list.slice(0, garbage.length)).toEqual(garbage);
 		expect(list.at(-1)).toMatchObject({ user_hash: identity.userHash, name: 'Anna' });
+	});
+
+	it('never destroys an account it opened from the list: clear() forgets only its id', async () => {
+		const { source, storage, credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		const before = await listed();
+		expect(await userHashOf(source.load())).toBe(entry.user_hash);
+		await source.clear();
+		expect(await vault.prfLockOf(entry.vaultId)).not.toBeNull();
+		expect(await owner(entry.vaultId)).toBe(entry.user_hash);
+		expect(await listed()).toEqual(before);
+		expect([...storage.m.keys()]).toEqual([]);
+		// Still the device's account: the next start opens it again.
+		expect(await userHashOf(source.load())).toBe(entry.user_hash);
+	});
+
+	it('makes its new vault beside an account it opened, and later replaces only its own', async () => {
+		const { source, storage, credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		await source.load();
+		const made = await source.create!({ name: 'New' });
+		const mine = storage.getItem('vm-guest')!;
+		expect(mine).not.toBe(entry.vaultId);
+		expect(storage.getItem('vm-guest:adopted')).toBeNull();
+		expect(await vault.prfLockOf(entry.vaultId)).not.toBeNull();
+		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([
+			{ user_hash: entry.user_hash, vaultId: entry.vaultId, name: 'Anna' },
+			{ user_hash: openIdentity(made).userHash, vaultId: mine, name: 'New' },
+		]);
+		await source.save(generateIdentityKeys()); // over its own vault: that one goes
+		expect(await vault.prfLockOf(mine)).toBeNull();
+		await source.clear();
+		expect(await vault.prfLockOf(entry.vaultId)).not.toBeNull();
+		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ user_hash: entry.user_hash, vaultId: entry.vaultId }]);
+		expect(await deviceAccounts.readDeviceAccounts()).toHaveLength(1);
+	});
+
+	it('drops its own vault on clear() even beside a stale mark of an opened one', async () => {
+		const { source, storage } = vaultSource();
+		await source.save(generateIdentityKeys());
+		const mine = storage.getItem('vm-guest')!;
+		storage.setItem('vm-guest:adopted', 'another-vault'); // left by a removal that failed
+		await source.clear();
+		expect(await vault.prfLockOf(mine)).toBeNull();
+		expect([...storage.m.keys()]).toEqual([]);
+	});
+
+	it('does not open an account BuckitUp\'s app hides as a failed restore', async () => {
+		const { credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		const store = await raw();
+		const opens = async () => vaultSource({ credentials }).source.has();
+		await store.set(`pq-restore-leftover-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null });
+		expect(await opens()).toBe(false);
+		await store.remove(`pq-restore-leftover-${entry.vaultId}`);
+		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null, failed: true });
+		expect(await opens()).toBe(false);
+		// A restore under way, or a mark of another account, does not hide it.
+		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: entry.user_hash, replacedCard: null });
+		expect(await opens()).toBe(true);
+		await store.set(`pq-restore-pending-${entry.vaultId}`, { userHash: 'someone-else', replacedCard: null, failed: true });
+		expect(await opens()).toBe(true);
+		await store.remove(`pq-restore-pending-${entry.vaultId}`);
 	});
 });

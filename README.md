@@ -319,6 +319,14 @@ keeps the list in this format:
   array reads as empty.
 - `pq-vault-owner-<vaultId>` (`vaultOwnerKey`): the `user_hash` the vault was
   made for.
+- `pq-restore-leftover-<vaultId>` (`RESTORE_LEFTOVER_PREFIX`) and
+  `pq-restore-pending-<vaultId>` (`RESTORE_PENDING_PREFIX`): BuckitUp's app's
+  marks of a restore into that vault, `{ userHash, replacedCard, failed? }`.
+  An entry whose vault has a leftover mark, or a pending mark with `failed`,
+  naming the entry's `user_hash` is a failed restore: the app hides it (and
+  shows `replacedCard` instead, if any), and no other frontend opens it
+  (`isFailedRestore`; a mark that cannot be read counts as none).
+  `readDeviceAccounts` still returns such entries.
 
 `rememberDeviceAccount` adds an account's entry (its card fields from `card`,
 or derived from `keys`) and the owner record when absent. An entry of the
@@ -717,12 +725,16 @@ const thread = client.openChat(venue!, guestHash);
   ([Accounts on this device](#accounts-on-this-device)), the list BuckitUp's
   app signs in from, and a source that has no vault of its own yet opens the
   account already on that list for its `rpId` (the first, or the one `pick`
-  chooses) instead of making a second one. A guest and an owner on one site
-  are that one account, or personas of it. `create({ name })` makes a whole
-  account with its seed (`writeAccountKeys`) and lists it under `name`
-  (`startIdentity` passes the card's name); `save(keys)` keeps the given keys
-  only. An opened account is the source's: `save` and `create` replace its
-  vault and `clear` drops it, for BuckitUp's app as well. `renameCard`
+  chooses; never one the app hides as a failed restore) instead of making a
+  second one. A guest and an owner on one site are that one account, or
+  personas of it. `create({ name })` makes a whole account with its seed
+  (`writeAccountKeys`) and lists it under `name` (`startIdentity` passes the
+  card's name); `save(keys)` keeps the given keys only. A source never
+  destroys an account it did not make: for an account it opened from the
+  list (marked under `<storageKey>:adopted`), `clear` forgets only the
+  source's pointer, and `save` and `create` make their new vault beside it,
+  so the account stays on the device for BuckitUp's app. A vault the source
+  made, or one of 1.7.0, is replaced and dropped as before. `renameCard`
   changes the card only; `renameDeviceAccount` changes the name on the list.
   A failed write of the list keeps the vault and the keys and is reported
   to `onDeviceListError`. `memorySource` lives in memory. `devLocalSource`

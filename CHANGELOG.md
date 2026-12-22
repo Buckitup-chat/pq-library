@@ -14,7 +14,8 @@ dist-tag.
   frontend of an origin sees the same accounts. `readDeviceAccounts`,
   `rememberDeviceAccount`, `forgetDeviceAccount` and `renameDeviceAccount`
   change the list under the Web Lock `pq-vaults-registry` and keep fields
-  they do not know. See
+  they do not know; `isFailedRestore` tells an entry the app hides as a
+  failed restore. See
   [Accounts on this device](README.md#accounts-on-this-device).
 
 ### Changed
@@ -23,8 +24,11 @@ dist-tag.
   vaults it makes on the device's list and takes off those it drops, and
   `load()` lists a vault made by 1.7.0. A source with no vault of its own
   opens the account already on the list for its `rpId` (option `pick`
-  chooses among several), so `startIdentity` no longer makes a second
-  account beside the one BuckitUp's app or another frontend made. A failed
+  chooses among several; an entry BuckitUp's app hides as a failed restore
+  is skipped), so `startIdentity` no longer makes a second account beside
+  the one BuckitUp's app or another frontend made. A source never destroys
+  an account it opened that way: `clear()` forgets only its pointer, and
+  `save()` / `create()` make their vault beside it. A failed
   list write keeps the vault and the keys (`onDeviceListError`).
   `IdentitySource.create` takes an optional `{ name }`, which
   `startIdentity` passes.

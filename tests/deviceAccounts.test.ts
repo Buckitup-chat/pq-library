@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	DEVICE_ACCOUNTS_KEY,
 	forgetDeviceAccount,
+	isFailedRestore,
 	readDeviceAccounts,
+	RESTORE_LEFTOVER_PREFIX,
+	RESTORE_PENDING_PREFIX,
 	rememberDeviceAccount,
 	renameDeviceAccount,
 	type DeviceAccountsStorage,
@@ -101,6 +104,21 @@ describe('device accounts', () => {
 		}
 		const valid = { user_hash: 'h', vaultId: 'v', name: 'Anna' };
 		expect(await readDeviceAccounts(memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [null, valid, { user_hash: 'h' }, { user_hash: 1, vaultId: 'v' }, [valid]] }))).toEqual([valid]);
+	});
+
+	it('tells a failed restore the way BuckitUp\'s app hides it', async () => {
+		const account = { user_hash: 'h', vaultId: 'v' };
+		const failed = (marks: Record<string, unknown>) => isFailedRestore(account, memoryStorage(marks));
+		expect(await failed({})).toBe(false);
+		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'h' } })).toBe(true);
+		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'other' } })).toBe(false);
+		expect(await failed({ [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h', failed: true } })).toBe(true);
+		expect(await failed({ [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h' } })).toBe(false);
+		// A leftover mark decides, as in the app, even beside a pending one.
+		expect(await failed({ [`${RESTORE_LEFTOVER_PREFIX}v`]: { userHash: 'other' }, [`${RESTORE_PENDING_PREFIX}v`]: { userHash: 'h', failed: true } })).toBe(false);
+		const broken: DeviceAccountsStorage = { get: () => Promise.reject(new Error('idb')), set: async () => {}, remove: async () => {} };
+		expect(await isFailedRestore(account, broken)).toBe(false);
+		expect([RESTORE_LEFTOVER_PREFIX, RESTORE_PENDING_PREFIX]).toEqual(['pq-restore-leftover-', 'pq-restore-pending-']);
 	});
 
 	it('loses no account when several are added at once', async () => {

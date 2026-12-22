@@ -65,6 +65,33 @@ const rawList = async (storage: DeviceAccountsStorage): Promise<unknown[]> => {
 export const readDeviceAccounts = async (storage?: DeviceAccountsStorage): Promise<DeviceAccount[]> =>
 	(await rawList(await storageOf(storage))).filter(isEntry);
 
+/**
+ * Marks BuckitUp's app keeps of a restore into a vault, each
+ * `{ userHash, replacedCard, failed? }`: a leftover vault of a restore that
+ * failed (`pq-restore-leftover-<vaultId>`), and a restore under way or, with
+ * `failed: true`, one that failed (`pq-restore-pending-<vaultId>`).
+ */
+export const RESTORE_LEFTOVER_PREFIX = 'pq-restore-leftover-';
+export const RESTORE_PENDING_PREFIX = 'pq-restore-pending-';
+
+/**
+ * Whether BuckitUp's app hides this entry as a failed restore: its vault has
+ * a leftover mark, or a pending mark with `failed`, naming the entry's
+ * account (chat-frontend `#withoutFailedRestores`). A mark that cannot be
+ * read counts as none, as there.
+ */
+export const isFailedRestore = async (account: DeviceAccount, storage?: DeviceAccountsStorage): Promise<boolean> => {
+	try {
+		const store = await storageOf(storage);
+		const leftover = (await store.get(`${RESTORE_LEFTOVER_PREFIX}${account.vaultId}`)) as { userHash?: unknown } | null | undefined;
+		const pending = leftover ? null : ((await store.get(`${RESTORE_PENDING_PREFIX}${account.vaultId}`)) as { userHash?: unknown; failed?: unknown } | null | undefined);
+		const mark = leftover || (pending?.failed ? pending : null);
+		return !!mark && mark.userHash === account.user_hash;
+	} catch {
+		return false;
+	}
+};
+
 let localQueue: Promise<unknown> = Promise.resolve();
 
 interface Locks {
