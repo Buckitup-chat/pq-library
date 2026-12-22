@@ -14,14 +14,12 @@ dist-tag.
   frontend of an origin sees the same accounts. `readDeviceAccounts`,
   `rememberDeviceAccount`, `forgetDeviceAccount` and `renameDeviceAccount`
   change the list under BuckitUp's app's Web Lock `pq-restore`
-  (`DEVICE_ACCOUNTS_LOCK`; not reentrant) and keep fields they do not know.
-  `rememberDeviceAccount(…, { locking: 'if_available' })` skips the change
-  while the lock is taken (`busy`); `withDeviceAccountsLock` runs several
-  steps under it with a bounded wait (`DeviceAccountsBusyError`).
+  (`DEVICE_ACCOUNTS_LOCK`; not reentrant) and keep fields they do not know;
+  `withDeviceAccountsLock` runs several steps under it with a bounded wait
+  (`DeviceAccountsBusyError`), inside which changes pass `locking: 'held'`.
   `readDeviceAccounts(storage, { visible: true })` reads the list as the app
-  shows it, a failed restore replaced by the entry it replaced
-  (`shownDeviceAccount`); `vaultLeftBySwitch` reads the app's records of a
-  master change or passkey change. See
+  shows it: a failed restore replaced by the entry it replaced, or left out
+  (`shownDeviceAccount`). See
   [Accounts on this device](README.md#accounts-on-this-device).
 - `vault`: `readIdentityKeysWhole` (the keys and whether the vault holds a
   seed, in one read) and `prfVaultStored` (whether a vault's entries are on
@@ -29,39 +27,38 @@ dist-tag.
 
 ### Changed
 
-- `messaging`: one BuckitUp account per browser. `prfVaultSource.create()`
-  lists the account it makes on the device's list; `save(keys)` (keys only,
-  no seed) never lists. A source with no account of its own opens the one
-  already on the list for its `rpId` (option `pick` chooses among those it
-  can open: not hidden as failed restores, not locked the older way, the
-  vault on the device), so `startIdentity` no longer makes a second account
-  beside the one BuckitUp's app or another frontend made. `load()` opens one
-  vault: a chosen vault holding another account fails with
-  `DeviceAccountUnavailableError`. A listed account is kept under
-  `storageKey` as JSON `{"user_hash":…,"vault_id":…}` and opened in the
+- `messaging`: one BuckitUp account per browser, on the device's list.
+  `prfVaultSource.create()` lists the account it makes (waiting at most
+  10 s for the list's lock; when it cannot, `onDeviceListError`, the vault
+  is kept by id and a later `load()` lists it); `save(keys)` (keys only)
+  never lists. A source with no account of its own opens the one already
+  on the list for its `rpId` (option `pick` chooses among those it can open
+  without a prompt), so `startIdentity` no longer makes a second account
+  beside the one BuckitUp's app or another frontend made. A listed account
+  is kept under `storageKey` as JSON `{"user_hash":…}` and opened in the
   vault the list names for it now (after a passkey change in the app, the
-  new one); an entry it cannot open here fails with
-  `DeviceAccountUnavailableError` (described by `describeIdentityError`)
-  while `has()` stays true, so no second account is made in its place. An
-  account missing from the list, its vault still there with its owner
-  record and not left by a master change or passkey change, is listed
-  again (the app can write the list from an older copy); one the app
-  deleted is not. A plain vault id (1.7.0) is read as before, and a whole
-  account in it is listed on `load()` unless the app claims the vault for
-  another account or moved the account out of it. A source never destroys a
-  whole or listed account by default: `clear()` forgets only its pointer,
-  `save()` / `create()` make their vault beside it; only `save()`'s
-  keys-only vault (JSON `{"vault_id":…,"keys_only":true}`) is replaced and
-  dropped. `clear({ deleteAccount: true })` drops the vault and the entry
-  under the list's lock, waiting at most 10 s, and fails unless the entry
-  is gone; for the user's explicit decision only. A failed or skipped list
-  write keeps the vault and the keys (`onDeviceListError` for failures) and
-  is made on a later `load()`. `IdentitySource.create` takes an optional
-  `{ name }`, which `startIdentity` passes, and `IdentitySource.clear` an
-  optional `{ deleteAccount }`.
-- `messaging`: `prfVaultSource.has()` and `load()` now read the device's
-  list, so they need libsodium (the `sodium` option or `globalThis.sodium`)
-  where 1.7.0's `has()` read localStorage only.
+  new one). The source never repairs or interprets the app's own records:
+  an account the list does not show, or whose vault it cannot open here,
+  fails `load()` with `DeviceAccountUnavailableError` (with a `reason`,
+  described by `describeIdentityError`) while `has()` stays true, and
+  nothing is opened, made, listed or dropped in its place. A plain vault id
+  (1.7.0) is read as before, and a whole account in it is listed on
+  `load()`. Only `save()`'s keys-only vault (JSON
+  `{"vault_id":…,"keys_only":true}`) is ever dropped by default;
+  `clear()` forgets the pointer and `save()` / `create()` make their vault
+  beside a kept one. `clear({ deleteAccount: true })` drops the vault and
+  the entry under the list's lock (bounded wait), refuses a vault whose
+  owner record does not name the account, and fails unless the entry is
+  gone; for the user's explicit decision only. `IdentitySource.create`
+  takes an optional `{ name }`, which `startIdentity` passes, and
+  `IdentitySource.clear` an optional `{ deleteAccount }`.
+- `messaging`: `prfVaultSource.has()` without a pointer, and `load()`, now
+  read the device's list, so they need libsodium (the `sodium` option or
+  `globalThis.sodium`) where 1.7.0's `has()` read localStorage only.
+- BuckitUp's app (chat-frontend) still writes the list from its own copy;
+  to change there: read the list again under `withRestoreLock` before
+  writing it, keep it through `@buckitup/pq-client/deviceAccounts`, and
+  hold one account per browser.
 
 ### Fixed
 

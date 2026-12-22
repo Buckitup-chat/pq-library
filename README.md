@@ -325,11 +325,6 @@ keeps the list in this format:
   naming the entry's `user_hash` is a failed restore: the app shows the
   mark's `replacedCard` in its place, or nothing (`shownDeviceAccount`). A
   mark that cannot be read counts as none.
-- `pq-master-switch-<newVaultId>` and `pq-passkey-rotation-<newVaultId>`:
-  BuckitUp's app's records of a master change and of a passkey change,
-  `{ oldUserHash | userHash, oldVaultId, newVaultId }`, kept until it has
-  cleared the vault it left. `vaultLeftBySwitch(vaultId, storage)` says
-  whether such a record names a vault as the old one.
 
 `rememberDeviceAccount` adds an account's entry (its card fields from `card`,
 or derived from `keys`) and the owner record when absent. An entry of the
@@ -347,18 +342,24 @@ the list is made again on the list read under the Web Lock `pq-restore`
 nothing writes and locks nothing. That is the lock BuckitUp's app holds
 while it changes accounts (`withRestoreLock`: a restore, a passkey change, a
 master change, passkey prompts and network calls included), so a change
-made here waits for those. `rememberDeviceAccount(…, { locking:
-'if_available' })` changes nothing while the lock is taken (`{ kind: 'busy' }`)
-instead of waiting. `withDeviceAccountsLock(run, { timeoutMs })` runs several
-steps under the lock, waiting at most `timeoutMs` (10 s by default;
-`DeviceAccountsBusyError` after); inside, pass `locking: 'held'`. The lock is
-not reentrant: code that holds it must not call these functions without
+made here waits for those. `withDeviceAccountsLock(run, { timeoutMs })`
+runs several steps under the lock, waiting at most `timeoutMs` (10 s by
+default); when the wait runs out it throws `DeviceAccountsBusyError` and
+`run` is not called. Inside, pass `locking: 'held'`. The lock is not
+reentrant: code that holds it must not call these functions without
 `locking: 'held'`, or both wait forever. The app's own list writes do not
-read the list again under the lock: it writes from its own copy, so it can
-drop an entry another frontend added meanwhile. Each function
+yet read the list again under the lock: it writes from its own copy, so it
+can drop an entry another frontend added meanwhile (a chat-frontend fix;
+see below). Each function
 takes the storage as an optional argument (`get`, `set`, `remove`); the
 default, the vault storage, needs libsodium as `globalThis.sodium` like
 every vault call.
+
+Still to change in BuckitUp's app (chat-frontend), so the list stays one
+record every frontend can trust: read the list again under `withRestoreLock`
+before writing it, rather than writing its own copy; keep the list through
+`@buckitup/pq-client/deviceAccounts`; hold one account per browser, as this
+library does.
 
 ### A dialog
 
@@ -747,39 +748,41 @@ const thread = client.openChat(venue!, guestHash);
   personas of it. `create({ name })` makes a whole account with its seed
   (`writeAccountKeys`) and lists it under `name` (`startIdentity` passes the
   card's name); `save(keys)` keeps the given keys only and never lists them
-  (BuckitUp's app could not back such an account up). Under `storageKey` the
-  source keeps a listed account as JSON `{"user_hash":…,"vault_id":…}`, and
+  (BuckitUp's app could not back such an account up). The source reads the
+  list as BuckitUp's app shows it and never repairs or interprets the app's
+  own records: when something is off it stops with
+  `DeviceAccountUnavailableError` (`reason`) and keeps everything. Under
+  `storageKey` it keeps a listed account as JSON `{"user_hash":…}`, and
   `load()` opens the vault the list names for it now, so it follows a
-  passkey change made in BuckitUp's app. An entry it cannot open here (a
-  failed restore, a vault locked the older way, its vault gone, another
-  site's passkey) fails with `DeviceAccountUnavailableError`, and `has()`
-  stays true, so no other account is opened or made in its place. An account
-  missing from the list is not taken as deleted, as the app can write the
-  list from a copy older than the entry: while its vault is still there with
-  its owner record and no record of a master change or passkey change names
-  it as the old vault, `load()` lists it again. When the app deleted it or
-  moved the account away, `load()` goes on as a source without one. A vault
-  of a whole account kept by id (1.7.0, or a list or pointer write that
-  failed) is listed by `load()` unless the app claims it for another account
-  or moved the account out of it. A source never destroys a whole or listed
-  account by default: `clear()` forgets only the pointer, and `save` and
-  `create` make their new vault beside it; only `save()`'s keys-only vault
-  (JSON `{"vault_id":…,"keys_only":true}`), not listed, is replaced and
-  dropped. `clear({ deleteAccount: true })` drops the account's vault and its
-  entry under the list's lock (waiting at most 10 s, then
-  `DeviceAccountsBusyError`), and fails unless the entry is gone: the
-  account is gone from this device, BuckitUp's app included, so call it only
-  on the user's explicit decision. `load()` opens one vault (one passkey
-  prompt): when choosing a listed account it passes over those whose vault
-  is not on the device, and fails (`DeviceAccountUnavailableError`) when the
-  chosen vault holds another account; a cancelled passkey prompt is the
-  caller's. `has()` and `load()` read the list, which needs libsodium like
-  every vault call; with an account of its own the source looks at that
-  account's entry only. `renameCard`
-  changes the card only; `renameDeviceAccount` changes the name on the list.
-  A failed write of the list keeps the vault and the keys and is reported
-  to `onDeviceListError`; a write skipped while BuckitUp's app holds the
-  list's lock is not waited for. Either is made on a later `load()`. `memorySource` lives in memory. `devLocalSource`
+  passkey change made in BuckitUp's app. When the list does not show the
+  account (`not_listed`: removed, a master change, a failed restore), or its
+  vault is locked the older way (`legacy_lock`), gone (`no_vault`), another
+  site's (`other_site`) or holds another account (`other_account`), `load()`
+  fails, `has()` stays true, and nothing is opened, made, listed or dropped
+  in its place; `clear()` lets the source start over. With no account of
+  its own, `load()` opens one vault (one passkey prompt): of the listed
+  accounts it can open without asking (not locked the older way, a passkey
+  of this site, the vault on the device), the one `pick` chooses; when that
+  vault holds another account it fails with `other_account`, as BuckitUp's
+  app refuses such a vault too. The way past it is another `pick`, or
+  `create()`. A vault the source made is kept by id until listed (as 1.7.0
+  kept it); `load()` lists a whole account in it. `create()` waits at most
+  10 s for the list's lock; when it cannot list the account
+  (`onDeviceListError`: `DeviceAccountsBusyError` or a storage error) it
+  keeps it by vault id and a later `load()` lists it. Only `save()`'s
+  keys-only vault (JSON `{"vault_id":…,"keys_only":true}`) is ever
+  dropped: by `clear()`, and when `save()` or `create()` replace it. Every
+  other vault stays: `clear()` forgets only the pointer, and `save` and
+  `create` make their new vault beside it. `clear({ deleteAccount: true })`
+  drops the account's vault and its entry under the list's lock (waiting
+  at most 10 s, then `DeviceAccountsBusyError`), working on the entry as
+  read under the lock; it refuses a vault whose owner record names another
+  account or none (`other_account`) and fails unless the entry is gone
+  after. The account is then gone from this device, BuckitUp's app
+  included, so call it only on the user's explicit decision. `has()` and
+  `load()` read the list, which needs libsodium like every vault call.
+  `renameCard` changes the card only; `renameDeviceAccount` changes the name
+  on the list. `memorySource` lives in memory. `devLocalSource`
   keeps secret keys in plain localStorage and is for development only.
 - **Messages.** A `ChatMessage` has the opened `parts` and their one-line
   `text` (`previewText`). A peer's message is `waiting_key` until the peer's

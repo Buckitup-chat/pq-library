@@ -96,28 +96,8 @@ export const readDeviceAccounts = async (
 	return shown.filter((account): account is DeviceAccount => account !== null);
 };
 
-// BuckitUp's app's records of a master change and of a passkey change
-// (chat-frontend MASTER_SWITCH_PREFIX, PASSKEY_ROTATION_PREFIX), keyed by the
-// new vault's id: `{ oldUserHash | userHash, oldVaultId, newVaultId }`.
-const SWITCH_PREFIXES = ['pq-master-switch-', 'pq-passkey-rotation-'];
-
-/**
- * Whether BuckitUp's app has a record of moving an account out of this vault
- * (a master change or a passkey change it has not cleaned up): such a vault is
- * the old side of the change, never one to list again.
- */
-export const vaultLeftBySwitch = async (vaultId: string, storage: Pick<RawStorage, 'get' | 'keys'>): Promise<boolean> => {
-	const keys = (await storage.keys()).filter((key) => SWITCH_PREFIXES.some((prefix) => key.startsWith(prefix)));
-	const marks = await Promise.all(keys.map((key) => storage.get(key)));
-	return marks.some((mark) => (mark as { oldVaultId?: unknown } | null)?.oldVaultId === vaultId);
-};
-
-interface LockOptions {
-	ifAvailable?: boolean;
-	signal?: AbortSignal;
-}
 interface Locks {
-	request<T>(name: string, options: LockOptions, callback: (lock: unknown) => Promise<T>): Promise<T>;
+	request<T>(name: string, options: { signal?: AbortSignal }, callback: () => Promise<T>): Promise<T>;
 }
 const webLocks = () => (globalThis as { navigator?: { locks?: Locks } }).navigator?.locks;
 
@@ -133,11 +113,10 @@ export const DEVICE_ACCOUNTS_LOCK = 'pq-restore';
 
 /**
  * How a change of the list takes DEVICE_ACCOUNTS_LOCK: wait for it
- * (default); change nothing when another holds it (`if_available`: the result
- * says `busy`); or not at all, the caller holding it (`held`,
+ * (default), or not at all, the caller holding it (`held`, inside
  * withDeviceAccountsLock).
  */
-export type DeviceAccountsLocking = 'wait' | 'if_available' | 'held';
+export type DeviceAccountsLocking = 'wait' | 'held';
 
 /** DEVICE_ACCOUNTS_LOCK was not free within the wait: nothing was changed. */
 export class DeviceAccountsBusyError extends Error {
@@ -147,23 +126,35 @@ export class DeviceAccountsBusyError extends Error {
 	}
 }
 
+/** A signal that aborts after `ms`: AbortSignal.timeout, or a controller and a timer where it is missing. */
+const timeoutSignal = (ms: number): { signal: AbortSignal; done: () => void } => {
+	if (typeof AbortSignal.timeout === 'function') return { signal: AbortSignal.timeout(ms), done: () => {} };
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(new DOMException('The lock was not granted in time.', 'TimeoutError')), ms);
+	return { signal: controller.signal, done: () => clearTimeout(timer) };
+};
+
 /**
- * Runs `run` holding DEVICE_ACCOUNTS_LOCK, waiting for it at most `timeoutMs`
- * (DeviceAccountsBusyError after, with `run` not called). Inside, list
- * changes pass `locking: 'held'`. Without Web Locks, `run` is called as is.
+ * Runs `run` holding DEVICE_ACCOUNTS_LOCK, waiting for it at most `timeoutMs`:
+ * when the wait runs out, DeviceAccountsBusyError and `run` is not called.
+ * Inside, list changes pass `locking: 'held'`. Without Web Locks, `run` is
+ * called as is.
  */
 export const withDeviceAccountsLock = async <T>(run: () => Promise<T>, { timeoutMs = 10_000 }: { timeoutMs?: number } = {}): Promise<T> => {
 	const locks = webLocks();
 	if (!locks) return run();
+	const { signal, done } = timeoutSignal(timeoutMs);
 	let started = false;
 	try {
-		return await locks.request(DEVICE_ACCOUNTS_LOCK, { signal: AbortSignal.timeout(timeoutMs) }, () => {
+		return await locks.request(DEVICE_ACCOUNTS_LOCK, { signal }, () => {
 			started = true;
 			return run();
 		});
 	} catch (e) {
-		if (!started) throw new DeviceAccountsBusyError();
+		if (!started && signal.aborted) throw new DeviceAccountsBusyError();
 		throw e;
+	} finally {
+		done();
 	}
 };
 
@@ -171,24 +162,22 @@ export const withDeviceAccountsLock = async <T>(run: () => Promise<T>, { timeout
  * A change of the list: `change` says, from the list as read, what the list
  * becomes, or null for no change. Nothing is locked or written when the list
  * needs no change. Otherwise the change is made again on the list read under
- * DEVICE_ACCOUNTS_LOCK (see `locking`; where the browser has Web Locks), so
+ * DEVICE_ACCOUNTS_LOCK (unless `held`; where the browser has Web Locks), so
  * tabs and workers of the origin that take it do not lose each other's
- * changes. Resolves false when `if_available` found the lock taken.
+ * changes.
  */
 const updateList = async (
 	storage: DeviceAccountsStorage,
 	change: (list: unknown[]) => unknown[] | null,
 	locking: DeviceAccountsLocking = 'wait',
-): Promise<boolean> => {
-	if (!change(await rawList(storage))) return true;
+): Promise<void> => {
+	if (!change(await rawList(storage))) return;
 	const write = async () => {
 		const next = change(await rawList(storage));
 		if (next) await storage.set(DEVICE_ACCOUNTS_KEY, next);
-		return true;
 	};
 	const locks = locking === 'held' ? undefined : webLocks();
-	if (!locks) return write();
-	return locks.request(DEVICE_ACCOUNTS_LOCK, locking === 'if_available' ? { ifAvailable: true } : {}, (lock) => (lock ? write() : Promise.resolve(false)));
+	await (locks ? locks.request(DEVICE_ACCOUNTS_LOCK, {}, write) : write());
 };
 
 export type DeviceAccountToRemember = {
@@ -213,9 +202,7 @@ export type RememberDeviceAccount =
 	/** The entry was there with this vault; `renamed` when its name changed. */
 	| { kind: 'kept' | 'renamed'; account: DeviceAccount }
 	/** The list has this account in another vault; that entry is BuckitUp's record of it and is left as it is. */
-	| { kind: 'other_vault'; account: DeviceAccount }
-	/** `locking: 'if_available'` found the lock taken: nothing was written, the owner record either. */
-	| { kind: 'busy' };
+	| { kind: 'other_vault'; account: DeviceAccount };
 
 /**
  * Puts an account's vault on the device's list, as BuckitUp's app does when
@@ -238,7 +225,7 @@ export const rememberDeviceAccount = async (
 	// Derived (two signatures) on the first read, outside the lock, and only for a new entry.
 	let card = account.card;
 	let result: RememberDeviceAccount | undefined;
-	const done = await updateList(store, (list) => {
+	await updateList(store, (list) => {
 		const rest = replaces === undefined || replaces === vaultId ? list : list.filter((e) => !(isEntry(e) && e.vaultId === replaces));
 		const replaced = rest.length !== list.length;
 		const index = rest.findIndex((e) => isEntry(e) && e.user_hash === userHash);
@@ -260,7 +247,6 @@ export const rememberDeviceAccount = async (
 		}
 		return replaced ? rest : null;
 	}, locking);
-	if (!done) return { kind: 'busy' };
 	if (result!.kind !== 'other_vault' && (await store.get(vaultOwnerKey(vaultId))) == null) await store.set(vaultOwnerKey(vaultId), userHash);
 	if (replaces !== undefined && replaces !== vaultId) await store.remove(vaultOwnerKey(replaces));
 	return result!;
@@ -276,7 +262,7 @@ export const rememberDeviceAccount = async (
 export const forgetDeviceAccount = async (
 	{ vaultId, userHash }: { vaultId: string; userHash?: string },
 	storage?: DeviceAccountsStorage,
-	{ locking }: { locking?: 'wait' | 'held' } = {},
+	{ locking }: { locking?: DeviceAccountsLocking } = {},
 ): Promise<boolean> => {
 	const store = await storageOf(storage);
 	let removed = false;

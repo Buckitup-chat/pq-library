@@ -7,7 +7,6 @@ import {
 	renameDeviceAccount,
 	DeviceAccountsBusyError,
 	shownDeviceAccount,
-	vaultLeftBySwitch,
 	withDeviceAccountsLock,
 	type DeviceAccountsStorage,
 } from '@buckitup/pq-client/deviceAccounts';
@@ -174,36 +173,6 @@ describe('device accounts', () => {
 		expect(await shownDeviceAccount(restored, storage)).toBeNull();
 	});
 
-	it('knows a vault BuckitUp\'s app moved an account out of, by its master change and passkey change records', async () => {
-		const m = new Map<string, unknown>([
-			['pq-master-switch-n1', { oldUserHash: 'a', newUserHash: 'b', oldVaultId: 'm-old', newVaultId: 'n1' }],
-			['pq-passkey-rotation-n2', { userHash: 'c', oldVaultId: 'r-old', newVaultId: 'n2' }],
-			['pq-something-else', { oldVaultId: 'x-old' }],
-		]);
-		const storage = { get: async (k: string) => m.get(k), keys: async () => [...m.keys()] };
-		expect(await vaultLeftBySwitch('m-old', storage)).toBe(true);
-		expect(await vaultLeftBySwitch('r-old', storage)).toBe(true);
-		expect(await vaultLeftBySwitch('n1', storage)).toBe(false);
-		expect(await vaultLeftBySwitch('x-old', storage)).toBe(false);
-	});
-
-	it('changes nothing with if_available while the lock is taken, and waits otherwise', async () => {
-		const { hold, requests } = stubWebLocks();
-		const storage = memoryStorage();
-		const c = card();
-		const app = hold('pq-restore');
-		await app.taken;
-		expect(await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage, { locking: 'if_available' })).toEqual({ kind: 'busy' });
-		expect(storage.writes).toEqual([]);
-		expect(requests.at(-1)).toEqual({ name: 'pq-restore', options: { ifAvailable: true } });
-		const waiting = rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage);
-		await new Promise((r) => setTimeout(r, 20));
-		expect(storage.writes).toEqual([]);
-		app.release();
-		expect((await waiting).kind).toBe('added');
-		expect((await rememberDeviceAccount({ card: card(), vaultId: 'v2', vaultLock: 'prf' }, storage, { locking: 'if_available' })).kind).toBe('added');
-	});
-
 	it('waits a bounded time for the lock in withDeviceAccountsLock, and changes the list inside with locking: held', async () => {
 		const { hold, requests } = stubWebLocks();
 		const c = card();
@@ -220,5 +189,34 @@ describe('device accounts', () => {
 		// A failure inside is the caller's, not a busy lock.
 		const failure = new Error('drop failed');
 		await expect(withDeviceAccountsLock(async () => { throw failure; })).rejects.toBe(failure);
+	});
+
+	it('passes on a failure of `run` even after the wait would have run out', async () => {
+		stubWebLocks();
+		const failure = new Error('slow step failed');
+		await expect(withDeviceAccountsLock(async () => {
+			await new Promise((r) => setTimeout(r, 60));
+			throw failure;
+		}, { timeoutMs: 20 })).rejects.toBe(failure);
+	});
+
+	it('maps only a wait that ran out to DeviceAccountsBusyError, with a timer where AbortSignal.timeout is missing', async () => {
+		const { hold } = stubWebLocks();
+		const app = hold('pq-restore');
+		await app.taken;
+		const timeout = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')!;
+		Object.defineProperty(AbortSignal, 'timeout', { ...timeout, value: undefined });
+		try {
+			const started = Date.now();
+			await expect(withDeviceAccountsLock(async () => 'never', { timeoutMs: 40 })).rejects.toBeInstanceOf(DeviceAccountsBusyError);
+			expect(Date.now() - started).toBeGreaterThanOrEqual(30);
+		} finally {
+			Object.defineProperty(AbortSignal, 'timeout', timeout);
+			app.release();
+		}
+		// A lock request that fails for another reason is that reason.
+		const refusal = new DOMException('no locks here', 'SecurityError');
+		vi.stubGlobal('navigator', { locks: { request: () => Promise.reject(refusal) } });
+		await expect(withDeviceAccountsLock(async () => 'never')).rejects.toBe(refusal);
 	});
 });
