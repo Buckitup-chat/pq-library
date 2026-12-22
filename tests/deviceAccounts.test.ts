@@ -5,9 +5,14 @@ import {
 	readDeviceAccounts,
 	rememberDeviceAccount,
 	renameDeviceAccount,
+	DeviceAccountsBusyError,
+	shownDeviceAccount,
+	vaultLeftBySwitch,
+	withDeviceAccountsLock,
 	type DeviceAccountsStorage,
 } from '@buckitup/pq-client/deviceAccounts';
 import { cardKeyFields, generateIdentityKeys } from '@buckitup/pq-client/identity';
+import { stubWebLocks } from './helpers/webLocks';
 
 /** The records beside the list, by their literal keys: the format BuckitUp's app reads. */
 const record = {
@@ -35,19 +40,6 @@ const memoryStorage = (initial: Record<string, unknown> = {}) => {
 	return storage;
 };
 
-/** Web Locks as a browser grants them: one holder of a name at a time. */
-const serialLocks = () => {
-	const names: string[] = [];
-	let tail: Promise<unknown> = Promise.resolve();
-	const request = <T>(name: string, task: () => Promise<T>): Promise<T> => {
-		names.push(name);
-		const run = tail.then(task);
-		tail = run.catch(() => {});
-		return run;
-	};
-	vi.stubGlobal('navigator', { locks: { request } });
-	return names;
-};
 
 const card = () => cardKeyFields(generateIdentityKeys());
 
@@ -67,13 +59,13 @@ describe('device accounts', () => {
 	});
 
 	it('renames the entry of the same vault, keeps its name with rename: false, and neither locks nor writes when nothing changes', async () => {
-		const names = serialLocks();
+		const { names } = stubWebLocks();
 		const c = card();
 		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [{ user_hash: c.user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'Old', avatar: 'a.png' }], [record.owner('v1')]: c.user_hash });
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf', name: 'New', rename: false }, storage)).kind).toBe('kept');
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage)).kind).toBe('kept');
 		expect(storage.writes).toEqual([]);
-		expect(names).toEqual([]); // nor locked
+		expect(names()).toEqual([]); // nor locked
 		expect((await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf', name: 'New' }, storage)).kind).toBe('renamed');
 		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([{ user_hash: c.user_hash, vaultId: 'v1', vaultLock: 'prf', name: 'New', avatar: 'a.png' }]);
 	});
@@ -160,13 +152,73 @@ describe('device accounts', () => {
 	});
 
 	it("loses no account when several are added at once, under BuckitUp's app's Web Lock pq-restore", async () => {
-		const names = serialLocks();
+		const { names } = stubWebLocks();
 		const storage = memoryStorage();
 		const cards = [card(), card(), card()];
 		await Promise.all(cards.map((c, i) => rememberDeviceAccount({ card: c, vaultId: `v${i}`, vaultLock: 'prf' }, storage)));
 		expect((await readDeviceAccounts(storage)).map((a) => a.user_hash).sort()).toEqual(cards.map((c) => c.user_hash).sort());
 		await renameDeviceAccount(cards[0].user_hash, 'Anna', storage);
 		await forgetDeviceAccount({ vaultId: 'v1' }, storage);
-		expect(names).toEqual(Array(5).fill('pq-restore'));
+		expect(names()).toEqual(Array(5).fill('pq-restore'));
+	});
+
+	it('shows the entry a failed restore replaced, as BuckitUp\'s app does', async () => {
+		const restored = { user_hash: 'h', vaultId: 'new' };
+		const replacedCard = { user_hash: 'h', vaultId: 'old', name: 'Anna' };
+		const other = { user_hash: 'x', vaultId: 'vx' };
+		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [other, restored], [record.leftover('new')]: { userHash: 'h', replacedCard } });
+		expect(await readDeviceAccounts(storage, { visible: true })).toEqual([other, replacedCard]);
+		expect(await shownDeviceAccount(restored, storage)).toEqual(replacedCard);
+		expect(await shownDeviceAccount(other, storage)).toEqual(other);
+		await storage.set(record.leftover('new'), { userHash: 'h', replacedCard: null });
+		expect(await shownDeviceAccount(restored, storage)).toBeNull();
+	});
+
+	it('knows a vault BuckitUp\'s app moved an account out of, by its master change and passkey change records', async () => {
+		const m = new Map<string, unknown>([
+			['pq-master-switch-n1', { oldUserHash: 'a', newUserHash: 'b', oldVaultId: 'm-old', newVaultId: 'n1' }],
+			['pq-passkey-rotation-n2', { userHash: 'c', oldVaultId: 'r-old', newVaultId: 'n2' }],
+			['pq-something-else', { oldVaultId: 'x-old' }],
+		]);
+		const storage = { get: async (k: string) => m.get(k), keys: async () => [...m.keys()] };
+		expect(await vaultLeftBySwitch('m-old', storage)).toBe(true);
+		expect(await vaultLeftBySwitch('r-old', storage)).toBe(true);
+		expect(await vaultLeftBySwitch('n1', storage)).toBe(false);
+		expect(await vaultLeftBySwitch('x-old', storage)).toBe(false);
+	});
+
+	it('changes nothing with if_available while the lock is taken, and waits otherwise', async () => {
+		const { hold, requests } = stubWebLocks();
+		const storage = memoryStorage();
+		const c = card();
+		const app = hold('pq-restore');
+		await app.taken;
+		expect(await rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage, { locking: 'if_available' })).toEqual({ kind: 'busy' });
+		expect(storage.writes).toEqual([]);
+		expect(requests.at(-1)).toEqual({ name: 'pq-restore', options: { ifAvailable: true } });
+		const waiting = rememberDeviceAccount({ card: c, vaultId: 'v1', vaultLock: 'prf' }, storage);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(storage.writes).toEqual([]);
+		app.release();
+		expect((await waiting).kind).toBe('added');
+		expect((await rememberDeviceAccount({ card: card(), vaultId: 'v2', vaultLock: 'prf' }, storage, { locking: 'if_available' })).kind).toBe('added');
+	});
+
+	it('waits a bounded time for the lock in withDeviceAccountsLock, and changes the list inside with locking: held', async () => {
+		const { hold, requests } = stubWebLocks();
+		const c = card();
+		const storage = memoryStorage({ [DEVICE_ACCOUNTS_KEY]: [{ user_hash: c.user_hash, vaultId: 'v1' }] });
+		const app = hold('pq-restore');
+		await app.taken;
+		const run = vi.fn(async () => 'done');
+		await expect(withDeviceAccountsLock(run, { timeoutMs: 30 })).rejects.toBeInstanceOf(DeviceAccountsBusyError);
+		expect(run).not.toHaveBeenCalled();
+		expect(requests.at(-1)?.options.signal).toBeInstanceOf(AbortSignal);
+		app.release();
+		expect(await withDeviceAccountsLock(async () => forgetDeviceAccount({ vaultId: 'v1' }, storage, { locking: 'held' }))).toBe(true);
+		expect(storage.m.get(DEVICE_ACCOUNTS_KEY)).toEqual([]);
+		// A failure inside is the caller's, not a busy lock.
+		const failure = new Error('drop failed');
+		await expect(withDeviceAccountsLock(async () => { throw failure; })).rejects.toBe(failure);
 	});
 });

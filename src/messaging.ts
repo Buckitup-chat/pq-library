@@ -29,11 +29,13 @@ export {
 	exportKeys,
 	importKeys,
 	describeIdentityError,
+	DeviceAccountUnavailableError,
+	type DeviceAccountUnavailable,
 	type IdentitySource,
 	type ExportedKeys,
 	type PrfVaultSourceOptions,
 } from './identitySource.js';
-export { readDeviceAccounts, renameDeviceAccount, type DeviceAccount } from './deviceAccounts.js';
+export { DeviceAccountsBusyError, readDeviceAccounts, renameDeviceAccount, type DeviceAccount } from './deviceAccounts.js';
 export { createStore, type ReadableStore, type WritableStore } from './store.js';
 export { openVenueInbox, type VenueInbox, type InboxState, type InboxThread, type OpenInboxOptions } from './venueInbox.js';
 export { openOwner, listOwnedVenues, type OwnerSession, type OwnerState, type OwnedVenue, type VenueList, type OpenOwnerOptions } from './venueOwner.js';
