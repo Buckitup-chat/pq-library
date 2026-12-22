@@ -1,9 +1,11 @@
 import 'fake-indexeddb/auto';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error no types for libsodium-wrappers
 import sodium from 'libsodium-wrappers';
-import { accountSeedUserHash } from '@buckitup/pq-client/accountSeed';
-import { generateIdentityKeys, openIdentity, type IdentityKeys } from '@buckitup/pq-client/identity';
+import { accountSeedUserHash, generateAccount, wipeSeededAccount } from '@buckitup/pq-client/accountSeed';
+import { cardKeyFields, generateIdentityKeys, openIdentity, type IdentityKeys } from '@buckitup/pq-client/identity';
+import { fromBase64 } from '@buckitup/pq-client/signature';
+import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import {
 	devLocalSource,
 	exportKeys,
@@ -15,6 +17,7 @@ import {
 	type PrfVaultSourceOptions,
 } from '@buckitup/pq-client/messaging';
 import * as vault from '@buckitup/pq-client/vault';
+import * as deviceAccounts from '@buckitup/pq-client/deviceAccounts';
 import { mapStorage, messagingSetup } from './helpers/messaging';
 import { prfAuthenticator, type PrfSupport } from './helpers/prfAuthenticator';
 
@@ -129,7 +132,14 @@ afterEach(() => {
 
 const userHashOf = async (keys: Promise<IdentityKeys | null>) => openIdentity((await keys)!).userHash;
 
+/** Every test starts on a device with no accounts listed; vaults of earlier tests stay in IndexedDB, unlisted. */
+const resetDeviceList = async () => {
+	await (await vault.vaultStorage()).remove(deviceAccounts.DEVICE_ACCOUNTS_KEY);
+};
+
 describe('prfVaultSource', () => {
+	beforeEach(resetDeviceList);
+
 	it('saves into a passkey vault and loads the same keys back with one prompt', async () => {
 		const { source, storage, authenticator } = vaultSource();
 		expect(await source.has()).toBe(false);
@@ -148,14 +158,15 @@ describe('prfVaultSource', () => {
 		expect(authenticator.calls.length).toBe(prompts + 1);
 	});
 
-	it('keeps a guest and an owner on one site in two vaults', async () => {
+	it('opens one account for a guest and an owner on one site', async () => {
 		const { source: guest, storage, credentials } = vaultSource();
 		const owner = prfVaultSource({ storageKey: 'vm-owner', passkeyName: 'Owner', rpId: 'partner.example', credentials, storage });
-		const [g, o] = [generateIdentityKeys(), generateIdentityKeys()];
+		const g = generateIdentityKeys();
 		await guest.save(g);
-		await owner.save(o);
-		expect(await userHashOf(guest.load())).toBe(openIdentity(g).userHash);
-		expect(await userHashOf(owner.load())).toBe(openIdentity(o).userHash);
+		expect(await owner.has()).toBe(true);
+		expect(await userHashOf(owner.load())).toBe(openIdentity(g).userHash);
+		expect(storage.getItem('vm-owner')).toBe(storage.getItem('vm-guest'));
+		expect(await deviceAccounts.readDeviceAccounts()).toHaveLength(1);
 	});
 
 	it('replaces its vault on save and drops the old one', async () => {
@@ -285,5 +296,176 @@ describe('prfVaultSource', () => {
 		await source.save(keys);
 		expect(await userHashOf(source.load())).toBe(openIdentity(keys).userHash);
 		expect(load).toHaveBeenCalledTimes(2);
+	});
+});
+
+describe('prfVaultSource and the device list of accounts', () => {
+	beforeEach(resetDeviceList);
+
+	const raw = () => vault.vaultStorage();
+	const listed = async () => (await raw()).get(deviceAccounts.DEVICE_ACCOUNTS_KEY);
+	const owner = async (vaultId: string) => (await raw()).get(`pq-vault-owner-${vaultId}`);
+	const vaultRows = async () => (await (await raw()).keys()).filter((k) => k.startsWith('local-vault-')).length;
+
+	/** An account made the way BuckitUp's app makes one (chat-frontend createUserVault). */
+	const appAccount = async (credentials: vault.Credentials, { rpId = 'partner.example', name = 'Anna' } = {}) => {
+		const { vault: made } = await vault.createPrfVault({ name, credentials, rpId });
+		const account = generateAccount();
+		try {
+			const { user_hash, ...cardKeys } = cardKeyFields(account);
+			await vault.writeAccountKeys(made, account);
+			const entry = { user_hash, vaultId: made.id, vaultLock: 'prf', name, ...cardKeys, userStorage: {} };
+			const store = await raw();
+			const registry = ((await store.get(deviceAccounts.DEVICE_ACCOUNTS_KEY)) as unknown[] | undefined) ?? [];
+			await store.set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [...registry, entry]);
+			await store.set(`pq-vault-owner-${made.id}`, user_hash);
+			return entry;
+		} finally {
+			made.lock();
+			wipeSeededAccount(account);
+		}
+	};
+
+	it('lists the account it creates exactly as BuckitUp\'s app does, with its owner record', async () => {
+		const { client } = messagingSetup();
+		const { source, storage } = vaultSource();
+		const { identity, created } = await client().startIdentity(source, { name: 'Anna' });
+		expect(created).toBe(true);
+		const vaultId = storage.getItem('vm-guest')!;
+		const entries = (await listed()) as Array<Record<string, unknown>>;
+		expect(entries).toHaveLength(1);
+		const [entry] = entries;
+		// chat-frontend #writeNewAccount: { user_hash, vaultId, vaultLock, name, ...cardKeyFields minus user_hash, userStorage: {} }.
+		expect(Object.keys(entry)).toEqual(['user_hash', 'vaultId', 'vaultLock', 'name', 'sign_pkey', 'crypt_pkey', 'crypt_cert', 'contact_pkey', 'contact_cert', 'userStorage']);
+		expect(entry).toMatchObject({ user_hash: identity.userHash, vaultId, vaultLock: 'prf', name: 'Anna', userStorage: {} });
+		const card = identity.userCard({ name: 'Anna', ownerTimestamp: 1 });
+		expect(entry).toMatchObject({ sign_pkey: card.sign_pkey, crypt_pkey: card.crypt_pkey, contact_pkey: card.contact_pkey });
+		const signPkey = fromBase64(card.sign_pkey!);
+		expect(ml_dsa87.verify(fromBase64(entry.crypt_cert as string), fromBase64(card.crypt_pkey!), signPkey)).toBe(true);
+		expect(ml_dsa87.verify(fromBase64(entry.contact_cert as string), fromBase64(card.contact_pkey!), signPkey)).toBe(true);
+		expect(await owner(vaultId)).toBe(identity.userHash);
+	});
+
+	it('opens the account BuckitUp\'s app made instead of making a second one', async () => {
+		const { client } = messagingSetup();
+		const { source, storage, credentials, authenticator } = vaultSource();
+		const entry = await appAccount(credentials);
+		const before = await listed();
+		const rows = await vaultRows();
+		expect(await source.has()).toBe(true);
+		const started = await client().startIdentity(source, { name: 'Guest' });
+		expect(started.created).toBe(false);
+		expect(started.identity.userHash).toBe(entry.user_hash);
+		expect(storage.getItem('vm-guest')).toBe(entry.vaultId);
+		expect(authenticator.calls.filter((c) => c === 'create')).toHaveLength(1); // the app's passkey only
+		expect(await vaultRows()).toBe(rows);
+		expect(await listed()).toEqual(before);
+		// The next visit opens it through the remembered id.
+		expect(await userHashOf(source.load())).toBe(entry.user_hash);
+	});
+
+	it('does not open an account whose passkey belongs to another site', async () => {
+		const { source, credentials } = vaultSource();
+		await appAccount(credentials, { rpId: 'other.example' });
+		expect(await source.has()).toBe(false);
+		expect(await source.load()).toBeNull();
+	});
+
+	it('does not open a listed vault that holds another account', async () => {
+		const { source, storage, credentials } = vaultSource();
+		const entry = await appAccount(credentials);
+		const other = cardKeyFields(generateIdentityKeys()).user_hash;
+		const store = await raw();
+		await store.set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [{ ...entry, user_hash: other }]);
+		await expect(source.load()).rejects.toThrow();
+		expect(storage.getItem('vm-guest')).toBeNull();
+	});
+
+	it('opens the account `pick` chooses, or none', async () => {
+		const { credentials } = vaultSource();
+		await appAccount(credentials, { name: 'First' });
+		const second = await appAccount(credentials, { name: 'Second' });
+		const picking = vaultSource({ credentials, pick: (accounts) => accounts.find((a) => a.name === 'Second') ?? null }).source;
+		expect(await userHashOf(picking.load())).toBe(second.user_hash);
+		const none = vaultSource({ credentials, pick: () => null }).source;
+		expect(await none.has()).toBe(false);
+		expect(await none.load()).toBeNull();
+	});
+
+	it('lists a vault made before the list (pq-client 1.7.0) when it loads, and keeps a listed name', async () => {
+		const { source, storage } = vaultSource();
+		const keys = generateIdentityKeys();
+		await source.save(keys);
+		const vaultId = storage.getItem('vm-guest')!;
+		const store = await raw();
+		await store.remove(deviceAccounts.DEVICE_ACCOUNTS_KEY);
+		await store.remove(`pq-vault-owner-${vaultId}`);
+
+		expect(await userHashOf(source.load())).toBe(openIdentity(keys).userHash);
+		const [entry] = (await listed()) as deviceAccounts.DeviceAccount[];
+		expect(entry).toMatchObject({ user_hash: openIdentity(keys).userHash, vaultId, vaultLock: 'prf', name: 'Guest', userStorage: {} });
+		expect(await owner(vaultId)).toBe(entry.user_hash);
+
+		await deviceAccounts.renameDeviceAccount(entry.user_hash, 'Anna');
+		await source.load();
+		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ name: 'Anna' }]);
+	});
+
+	it('swaps the entry when it replaces its vault, and removes it on clear', async () => {
+		const { source, storage } = vaultSource();
+		const first = await source.create!({ name: 'Anna' });
+		const old = storage.getItem('vm-guest')!;
+		const next = generateIdentityKeys();
+		await source.save(next);
+		const vaultId = storage.getItem('vm-guest')!;
+		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ user_hash: openIdentity(next).userHash, vaultId, name: 'Guest' }]);
+		expect(await owner(old)).toBeNull();
+		expect(openIdentity(first).userHash).not.toBe(openIdentity(next).userHash);
+
+		await source.clear();
+		expect(await listed()).toEqual([]);
+		expect(await owner(vaultId)).toBeNull();
+	});
+
+	it('never changes or removes the entry of the same account in another vault', async () => {
+		const { source } = vaultSource();
+		const keys = generateIdentityKeys();
+		const { user_hash, ...cardKeys } = cardKeyFields(keys);
+		const appEntry = { user_hash, vaultId: 'app-vault', vaultLock: 'prf', name: 'Anna', ...cardKeys, userStorage: { theme: 'dark' } };
+		await (await raw()).set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [appEntry]);
+		await source.save(keys); // an import of the app's account into a vault of this source
+		expect(await listed()).toEqual([appEntry]);
+		await source.load();
+		expect(await listed()).toEqual([appEntry]);
+		await source.save(generateIdentityKeys()); // replaces, and drops, this source's vault
+		expect((await listed() as unknown[])[0]).toEqual(appEntry);
+		await source.clear();
+		expect(await listed()).toEqual([appEntry]);
+	});
+
+	it('keeps the vault and the keys when the list cannot be written', async () => {
+		const failure = new Error('list locked');
+		vi.stubGlobal('navigator', { ...globalThis.navigator, locks: { request: () => Promise.reject(failure) } });
+		const errors: unknown[] = [];
+		const { source } = vaultSource({ onDeviceListError: (e) => errors.push(e) });
+		const keys = await source.create!({ name: 'Anna' });
+		expect(errors).toEqual([failure]);
+		expect(await userHashOf(source.load())).toBe(openIdentity(keys).userHash);
+		vi.unstubAllGlobals();
+		await source.load();
+		expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ user_hash: openIdentity(keys).userHash, name: 'Guest' }]);
+	});
+
+	it('reads a garbled list as none and creates the account beside it', async () => {
+		const { client } = messagingSetup();
+		const { source } = vaultSource();
+		const garbage = [null, 5, 'x', { user_hash: 1, vaultId: 'v' }, { vaultId: 'only' }];
+		await (await raw()).set(deviceAccounts.DEVICE_ACCOUNTS_KEY, garbage);
+		expect(await source.has()).toBe(false);
+		expect(await listed()).toEqual(garbage);
+		const { identity } = await client().startIdentity(source, { name: 'Anna' });
+		const list = (await listed()) as unknown[];
+		expect(list.slice(0, garbage.length)).toEqual(garbage);
+		expect(list.at(-1)).toMatchObject({ user_hash: identity.userHash, name: 'Anna' });
 	});
 });

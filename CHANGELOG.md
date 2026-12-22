@@ -6,6 +6,29 @@ dist-tag.
 
 ## [Unreleased]
 
+### Added
+
+- `deviceAccounts`: the device's list of accounts as a standard of the
+  library, in the format BuckitUp's app keeps (`pq-vaults-registry` and
+  `pq-vault-owner-<vaultId>` in the vault storage), so every BuckitUp
+  frontend of an origin sees the same accounts. `readDeviceAccounts`,
+  `rememberDeviceAccount`, `forgetDeviceAccount` and `renameDeviceAccount`
+  change the list under the Web Lock `pq-vaults-registry` and keep fields
+  they do not know. See
+  [Accounts on this device](README.md#accounts-on-this-device).
+
+### Changed
+
+- `messaging`: one BuckitUp account per browser. `prfVaultSource` lists the
+  vaults it makes on the device's list and takes off those it drops, and
+  `load()` lists a vault made by 1.7.0. A source with no vault of its own
+  opens the account already on the list for its `rpId` (option `pick`
+  chooses among several), so `startIdentity` no longer makes a second
+  account beside the one BuckitUp's app or another frontend made. A failed
+  list write keeps the vault and the keys (`onDeviceListError`).
+  `IdentitySource.create` takes an optional `{ name }`, which
+  `startIdentity` passes.
+
 ### Fixed
 
 - `messaging`: `send` remembers the dialog key it saw or wrote for a pair
