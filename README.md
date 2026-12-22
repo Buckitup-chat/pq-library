@@ -358,8 +358,9 @@ every vault call.
 Still to change in BuckitUp's app (chat-frontend), so the list stays one
 record every frontend can trust: read the list again under `withRestoreLock`
 before writing it, rather than writing its own copy; keep the list through
-`@buckitup/pq-client/deviceAccounts`; hold one account per browser, as this
-library does.
+`@buckitup/pq-client/deviceAccounts`. Until then `prfVaultSource` only adds
+its own account to the list and opens no account it did not make; opening
+the device's account from another frontend comes after that change.
 
 ### A dialog
 
@@ -710,9 +711,8 @@ const source = prfVaultSource({
 	sodium: () => import('libsodium-wrappers').then((m) => m.default),
 });
 
-// On a click: a passkey prompt needs a user gesture. One BuckitUp account per
-// browser: this opens the one on the device (made here or by BuckitUp's app),
-// and creates it only when there is none.
+// On a click: a passkey prompt needs a user gesture. This opens the account the
+// source made before, or creates and lists one.
 const { identity, card, created } = await client.startIdentity(source, { name: 'Anna' });
 const chat = client.openChat(identity, venueHash);
 const stop = chat.subscribe(() => render(chat.getSnapshot())); // peer, connection, messages, sending, error
@@ -738,49 +738,57 @@ const thread = client.openChat(venue!, guestHash);
   (`card.kind`). `renameCard` changes the card's name. Cards are public: the
   name is seen by everyone who reads the card.
 - **Sources.** `prfVaultSource` keeps the keys in a passkey vault, as
-  BuckitUp's app does. A browser holds one BuckitUp account: the source's
-  vault is on the device's list of accounts
-  ([Accounts on this device](#accounts-on-this-device)), the list BuckitUp's
-  app signs in from, and a source that has no vault of its own yet opens the
-  account already on that list for its `rpId` (the first, or the one `pick`
-  chooses; never one the app hides as a failed restore) instead of making a
-  second one. A guest and an owner on one site are that one account, or
-  personas of it. `create({ name })` makes a whole account with its seed
+  BuckitUp's app does. The source lists the account it makes on the
+  device's list of accounts
+  ([Accounts on this device](#accounts-on-this-device)), so BuckitUp's app on
+  the same site signs in to it too. It opens only an account it made
+  itself: with nothing of its own under `storageKey`, `has()` is false and
+  `load()` returns null whatever the list holds, and `startIdentity` creates
+  an account. `create({ name })` makes a whole account with its seed
   (`writeAccountKeys`) and lists it under `name` (`startIdentity` passes the
   card's name); `save(keys)` keeps the given keys only and never lists them
   (BuckitUp's app could not back such an account up). The source reads the
-  list as BuckitUp's app shows it and never repairs or interprets the app's
-  own records: when something is off it stops with
-  `DeviceAccountUnavailableError` (`reason`) and keeps everything. Under
-  `storageKey` it keeps a listed account as JSON `{"user_hash":…}`, and
-  `load()` opens the vault the list names for it now, so it follows a
-  passkey change made in BuckitUp's app. When the list does not show the
-  account (`not_listed`: removed, a master change, a failed restore), or its
-  vault is locked the older way (`legacy_lock`), gone (`no_vault`), another
-  site's (`other_site`) or holds another account (`other_account`), `load()`
-  fails, `has()` stays true, and nothing is opened, made, listed or dropped
-  in its place; `clear()` lets the source start over. With no account of
-  its own, `load()` opens one vault (one passkey prompt): of the listed
-  accounts it can open without asking (not locked the older way, a passkey
-  of this site, the vault on the device), the one `pick` chooses; when that
-  vault holds another account it fails with `other_account`, as BuckitUp's
-  app refuses such a vault too. The way past it is another `pick`, or
-  `create()`. A vault the source made is kept by id until listed (as 1.7.0
-  kept it); `load()` lists a whole account in it. `create()` waits at most
-  10 s for the list's lock; when it cannot list the account
-  (`onDeviceListError`: `DeviceAccountsBusyError` or a storage error) it
-  keeps it by vault id and a later `load()` lists it. Only `save()`'s
+  list as BuckitUp's app shows it and never repairs it. Under `storageKey`
+  it keeps a listed account as JSON `{"user_hash":…,"vault_id":…}`, the
+  vault being the one the list last named for it. `load()` opens the vault
+  the list shows for the account now, so it follows a passkey change made
+  in BuckitUp's app, and remembers that vault. When the list does not show
+  the account (removed, or hidden as a failed restore), `load()` opens the
+  remembered vault if it is still there (its keys must be the account's),
+  without listing it again; when that is gone too it fails with
+  `DeviceAccountUnavailableError` `not_listed`. It fails the same way, with
+  `legacy_lock`, `no_vault`, `other_site` or `other_account`, when the
+  listed vault is locked the older way, gone, another site's or holds
+  another account. Then `has()` stays true and nothing is opened, made,
+  listed or dropped in its place; `clear()` lets the source start over. A
+  vault kept by id (1.7.0, or a `create()` not listed yet) is opened; when
+  the list has its account, in that vault or another, the source keeps the
+  account by `user_hash` from then on. When the list does not, a whole
+  account in it is listed, unless the vault has an owner record: this
+  library listed it before and the list no longer has it (BuckitUp's app
+  removed it), so it is not listed again. Listing waits at most 10 s for
+  the list's lock, in `create()` and in such a `load()`; when it cannot
+  list the account (`onDeviceListError`: `DeviceAccountsBusyError` or a
+  storage error) it keeps it by vault id and a later `load()` lists it.
+  Opening an account another frontend made (so a guest and an owner on one
+  site share one account) is a later step, once BuckitUp's app reads the
+  list again under its lock before writing it (below). Only `save()`'s
   keys-only vault (JSON `{"vault_id":…,"keys_only":true}`) is ever
-  dropped: by `clear()`, and when `save()` or `create()` replace it. Every
-  other vault stays: `clear()` forgets only the pointer, and `save` and
-  `create` make their new vault beside it. `clear({ deleteAccount: true })`
-  drops the account's vault and its entry under the list's lock (waiting
-  at most 10 s, then `DeviceAccountsBusyError`), working on the entry as
-  read under the lock; it refuses a vault whose owner record names another
-  account or none (`other_account`) and fails unless the entry is gone
-  after. The account is then gone from this device, BuckitUp's app
-  included, so call it only on the user's explicit decision. `has()` and
-  `load()` read the list, which needs libsodium like every vault call.
+  dropped, and only while the list has no entry for it: by `clear()`, and
+  when `save()` or `create()` replace it. Every other vault stays: `clear()`
+  forgets only the pointer, and `save` and `create` make their new vault
+  beside it. `clear({ deleteAccount: true })` deletes the source's account
+  from this device, BuckitUp's app included, so call it only on the user's
+  explicit decision. It waits at most 10 s for the list's lock
+  (`DeviceAccountsBusyError`) and works on the list as read under it. A
+  listed account (by `user_hash`; a vault kept by id: that vault's entry)
+  loses its vault and entry only when the vault's owner record names the
+  account (else `other_account`), and the call fails unless the entry is
+  gone after. An account the list does not have loses the source's own
+  vault of it: the vault kept by id, or the remembered one while it is
+  there and its owner record names no other account; with neither,
+  `not_listed`. `has()` reads `storageKey` only; the other calls need
+  libsodium like every vault call.
   `renameCard` changes the card only; `renameDeviceAccount` changes the name
   on the list. `memorySource` lives in memory. `devLocalSource`
   keeps secret keys in plain localStorage and is for development only.
