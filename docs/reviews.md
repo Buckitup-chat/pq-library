@@ -63,12 +63,10 @@ message decoder does. One that is not is skipped and the rest of the review
 reads; the builders throw `TypeError` on the same photo.
 
 Photos keep rating, padding, text and place at their positions, so a decoder
-that reads those and ignores further elements, as the contract asks (this
-module from 1.8.0 on), reads a review with photos as before. One that wants
-exactly three elements does not read it, as it already does not read one with
-a place: the chat server's own LiveView reader
-(`ChatWeb.ElectricLive.ReviewContent.decode`) on its `main` does so, and
-reads further elements on `feat/review-contacts-only`.
+that reads those and ignores further elements, as the contract asks, reads a
+review with photos as before: this module from 1.8.0 on, and the chat
+server's LiveView reader (`ChatWeb.ElectricLive.ReviewContent.decode`),
+which reads rating and text and shows neither the place nor the photos.
 
 ### Photos
 
@@ -80,7 +78,7 @@ carries the author as `uploaderHash`, the uploader whose manifest to accept.
 
 - The server has no access rule per file: in `trust` mode reading
   `files` and `file_chunk` takes read sessions for those shapes, as reading
-  `review` takes one for `review`, and anyone with such a session and the
+  `contact_review` takes one for it, and anyone with such a session and the
   file id gets the encrypted chunks. The key is only in the review content.
 - The padding hides whether a review has text, not its photos: each photo
   adds a few hundred bytes to the ciphertext, and its `files` row names the
