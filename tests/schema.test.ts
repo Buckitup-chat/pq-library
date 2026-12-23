@@ -125,6 +125,8 @@ describe('schema.generated.ts', () => {
 			'vouch_tokens',
 			'origins',
 			'origin_settings',
+			'contact_review',
+			'contact_review_list',
 		]);
 	});
 

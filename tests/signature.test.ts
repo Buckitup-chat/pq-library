@@ -12,20 +12,14 @@ import {
 	padBase64,
 	fromBase64,
 } from '@buckitup/pq-client/signature';
+import { framed } from './helpers/signedFixtures';
 
 // The payload is a wire contract with the Elixir server
 // (Chat.Data.Integrity.signature_payload/1). These vectors pin the exact
 // bytes, so a well-meant refactor here fails loudly instead of turning every
 // write into a server-side "invalid_signature".
 //
-// Each field is u32be(byte length) || UTF-8 encoded value, sorted by key.
-const framed = (...values: string[]): number[] =>
-	values.flatMap((v) => {
-		const bytes = Array.from(new TextEncoder().encode(v));
-		const n = bytes.length;
-		return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff, ...bytes];
-	});
-
+// Each field is u32be(byte length) || UTF-8 encoded value, sorted by key (`framed`).
 const payloadOf = (fields: Parameters<typeof canonicalPayload>[0]): number[] => Array.from(canonicalPayload(fields));
 
 describe('canonicalPayload — cross-implementation vectors', () => {

@@ -128,6 +128,19 @@ export interface AvatarGalleryAccessPart extends Extensible {
 	galleryKeyB64: string;
 }
 
+/**
+ * The sender's review list key (chat repo
+ * docs/pq/reqs/reviews/pq_review_contacts.done.md, "Key delivery"): it opens
+ * the keys of the reviews the sender shares with contacts. A newer one
+ * replaces it when the sender rotates the key; the reviews module reads and
+ * builds it.
+ */
+export interface ReviewListKeyPart extends Extensible {
+	kind: 'review_list_key';
+	/** 32 bytes, base64 without padding. */
+	keyB64: string;
+}
+
 /** A photo the sender took out of their gallery (07 §"avatar_removed"). */
 export interface AvatarRemovedPart extends Extensible {
 	kind: 'avatar_removed';
@@ -291,6 +304,7 @@ export type ContentPart =
 	| AvatarPart
 	| AvatarRemovedPart
 	| AvatarGalleryAccessPart
+	| ReviewListKeyPart
 	| CheckpointPart
 	| RecoverySharePart
 	| RecoveryShareReturnPart
@@ -314,8 +328,21 @@ export const isAvatarId = (s: unknown): s is string => typeof s === 'string' && 
 export const isGalleryUuid = (s: unknown): s is string =>
 	typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
 
-export const isGalleryKeyB64 = (s: unknown): s is string =>
-	typeof s === 'string' && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/.test(s);
+const KEY32_B64 = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]$/;
+const KEY32_B64_PADDING_OPTIONAL = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=?$/;
+
+/**
+ * A 32-byte key as standard base64: without padding, or with
+ * `padding: 'optional'` also with its one trailing '='.
+ */
+export const isKey32B64 = (s: unknown, { padding = 'none' }: { padding?: 'none' | 'optional' } = {}): s is string =>
+	typeof s === 'string' && (padding === 'optional' ? KEY32_B64_PADDING_OPTIONAL : KEY32_B64).test(s);
+
+/** A gallery key: 32 bytes, base64 without padding only. */
+export const isGalleryKeyB64 = (s: unknown): s is string => isKey32B64(s);
+
+/** A review list key: 32 bytes, base64 without padding as it is sent, or with it. */
+export const isReviewListKeyB64 = (s: unknown): s is string => isKey32B64(s, { padding: 'optional' });
 
 const encodePart = (part: ContentPart): unknown => {
 	switch (part.kind) {
@@ -355,6 +382,9 @@ const encodePart = (part: ContentPart): unknown => {
 				throw new TypeError('malformed avatar_gallery_access part');
 			}
 			return { avatar_gallery_access: [part.version, part.galleryUuid, part.galleryKeyB64, ...(part.rest ?? [])] };
+		case 'review_list_key':
+			if (!isReviewListKeyB64(part.keyB64)) throw new TypeError('malformed review_list_key part');
+			return { review_list_key: [part.keyB64, ...(part.rest ?? [])] };
 		case 'video':
 			return {
 				video: [
@@ -424,6 +454,14 @@ const RECOVERY_LABELS = {
 type RecoveryPart = Extract<ContentPart, { kind: keyof typeof RECOVERY_LABELS }>;
 const isRecoveryPart = (part: ContentPart): part is RecoveryPart => Object.hasOwn(RECOVERY_LABELS, part.kind);
 
+/** How key-delivery messages read in text, previews and quotes: never as the key itself. */
+const KEY_LABELS = {
+	review_list_key: '🔑 reviews shared with you',
+} as const;
+
+type KeyPart = Extract<ContentPart, { kind: keyof typeof KEY_LABELS }>;
+const isKeyPart = (part: ContentPart): part is KeyPart => Object.hasOwn(KEY_LABELS, part.kind);
+
 /** How profile-photo messages read in text, previews and quotes. */
 const AVATAR_LABELS = {
 	avatar: '🖼 profile photo',
@@ -450,6 +488,7 @@ const COPIED_IN_QUOTES = new Set<ContentPart['kind']>(['text', 'quote', 'file', 
 const quotable = (part: ContentPart): ContentPart => {
 	if (COPIED_IN_QUOTES.has(part.kind)) return part;
 	if (isRecoveryPart(part)) return { kind: 'text', text: RECOVERY_LABELS[part.kind] };
+	if (isKeyPart(part)) return { kind: 'text', text: KEY_LABELS[part.kind] };
 	// A photo is named, not copied: an inline one would repeat its bytes, and
 	// an avatar part inside a reply is not the replier's photo.
 	if (isAvatarPart(part)) return { kind: 'text', text: AVATAR_LABELS[part.kind] };
@@ -524,6 +563,7 @@ const decodeValue = (value: unknown): ContentPart[] => {
 			}
 			if (type === 'avatar') return [decodeAvatar(obj.avatar)];
 			if (type === 'avatar_gallery_access') return [decodeGalleryAccess(obj.avatar_gallery_access)];
+			if (type === 'review_list_key') return [decodeReviewListKey(obj.review_list_key)];
 			if (type === 'avatar_removed') {
 				const r = obj.avatar_removed;
 				if (!Array.isArray(r) || !isAvatarId(r[0])) return [{ kind: 'unknown', type, value: r }];
@@ -675,6 +715,12 @@ const decodeGalleryAccess = (r: unknown): AvatarGalleryAccessPart | UnknownPart 
 	return { kind: 'avatar_gallery_access', version: AVATAR_GALLERY_ACCESS_VERSION, galleryUuid: r[1], galleryKeyB64: r[2], ...tailOf(r, 3) };
 };
 
+/** A key that is not one is kept verbatim as an unknown part, as a malformed gallery access is: it opens nothing. */
+const decodeReviewListKey = (r: unknown): ReviewListKeyPart | UnknownPart => {
+	if (!Array.isArray(r) || !isReviewListKeyB64(r[0])) return { kind: 'unknown', type: 'review_list_key', value: r };
+	return { kind: 'review_list_key', keyB64: r[0], ...tailOf(r, 1) };
+};
+
 const tailOf = (arr: unknown[], known: number): Extensible =>
 	arr.length > known ? { rest: arr.slice(known) } : {};
 
@@ -798,6 +844,7 @@ export const contentToText = (parts: ContentPart[]): string =>
 			if (p.kind === 'file' || p.kind === 'image' || p.kind === 'video') return '';
 			if (p.kind === 'checkpoint') return ''; // renders as its own marker
 			if (isRecoveryPart(p)) return RECOVERY_LABELS[p.kind];
+			if (isKeyPart(p)) return KEY_LABELS[p.kind];
 			if (isAvatarPart(p)) return AVATAR_LABELS[p.kind];
 			// No bubble draws an inline picture yet, so it is named rather than left blank.
 			if (p.kind === 'inline_image') return `🖼 ${p.name}`;

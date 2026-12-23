@@ -124,6 +124,37 @@ export interface OriginSettingRow {
 	[key: string]: unknown;
 }
 
+// chat: lib/chat/data/schemas/contact_review.ex. A review only the author's
+// contacts read: content_b64 is the content JSON sealed under the review's own
+// key. review_hash is `crv_` + 128 hex; author_hash and origin_hash never change.
+export interface ContactReviewRow {
+	review_hash: string;
+	origin_hash: string;
+	author_hash: string;
+	content_b64: string | null;
+	deleted_flag: boolean;
+	parent_sign_hash: string | null;
+	owner_timestamp: number;
+	sign_b64: string | null;
+	sign_hash: string | null;
+	[key: string]: unknown;
+}
+
+// chat: lib/chat/data/schemas/contact_review_list.ex. One row per contact
+// review of its author: password_b64 is the review's key sealed under the
+// author's review list key. No moderation proofs.
+export interface ContactReviewListRow {
+	user_hash: string;
+	review_hash: string;
+	origin_hash: string;
+	password_b64: string | null;
+	deleted_flag: boolean;
+	owner_timestamp: number;
+	sign_b64: string | null;
+	sign_hash: string | null;
+	[key: string]: unknown;
+}
+
 /** Per-row outcome of POST /ingest_each. */
 export interface IngestRowResult {
 	index: number;

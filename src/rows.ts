@@ -57,6 +57,8 @@ export type {
 	OriginRow,
 	OriginSettingRow,
 	ModerationMode,
+	ContactReviewRow,
+	ContactReviewListRow,
 } from './types.js';
 
 export type RowVerdict =
@@ -148,6 +150,8 @@ const MUTATION_KEYS: Record<string, readonly string[]> = {
 	vouch_tokens: ['kind', 'issuer_hash', 'subject_hash'],
 	origins: ['origin_hash'],
 	origin_settings: ['origin_hash', 'key'],
+	contact_review: ['review_hash'],
+	contact_review_list: ['user_hash', 'review_hash'],
 };
 
 export type RowMutation =
