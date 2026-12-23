@@ -170,8 +170,10 @@ The service's delete changeset sets `deleted_flag`, `chunk_sign_hashes`,
 `owner_timestamp` and `sign_b64`; the other columns stay as stored. It
 verifies the signature over the whole row under the stored uploader's key, so
 only the uploader can delete. A row that carries `sign_b64` must verify under
-the uploader's key before `buildFileDeletion` signs anything: a stale or
-altered copy throws `TypeError` here rather than coming back as 422.
+the uploader's key before `buildFileDeletion` signs anything: an altered copy
+throws `TypeError` here rather than coming back as 422. An older version of
+the row that the uploader did sign passes this check, and the service answers
+422 because its stored row is newer: read the row again and rebuild.
 
 | Service answer | Meaning |
 | --- | --- |
@@ -179,6 +181,14 @@ altered copy throws `TypeError` here rather than coming back as 422.
 | 400 `Invalid operation` | The key proof is not by the uploader `original` names, or the server has no card for it |
 | 422 `validation_failed` | The signature is not the stored uploader's, or `owner_timestamp` is not newer than the stored row's |
 | 403 `not_in_trust_chain` | On a gated server: the owner's chain does not reach the uploader for `device.<id>.storage.write.file` |
+
+An update needs the stored row on the server it is sent to. A deletion built
+from `manifest.modified` before the manifest insert committed, or sent to a
+server the row has not synced to (one account may live on several servers),
+is refused; it is not a key-proof problem.
+
+On `{ kind: 'unknown' }` (sent, no answer) read the row back before retrying:
+if the deletion landed, a retry with the same `ownerTimestamp` answers 422.
 
 ### After deletion
 

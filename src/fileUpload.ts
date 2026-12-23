@@ -260,8 +260,9 @@ export const uploadFileChunks = async (opts: {
  * 't'/'f'), or `manifest.modified` of the manifest `uploadFileChunks`
  * returned. A row missing a signed column throws a TypeError naming it.
  * `ownerTimestamp` must be newer than the row's. A row that carries sign_b64
- * must verify under the uploader's key, so a stale or altered copy fails here
- * rather than with the service's 422. The service's delete changeset sets
+ * must verify under the uploader's key, so an altered copy fails here rather
+ * than with the service's 422; an older version the uploader did sign passes
+ * and the service answers 422. The service's delete changeset sets
  * deleted_flag, chunk_sign_hashes, owner_timestamp and sign_b64, verifies the
  * signature over the whole row under the stored uploader's key, and wants the
  * uploader's key proof: send the mutation with
@@ -275,11 +276,11 @@ export const buildFileDeletion = (
 	const fields = rowSignableFields('files', row);
 	if (fields.uploader_hash !== uploader.userHash) throw new TypeError(`files: ${String(fields.file_id)} belongs to another uploader`);
 	if (fields.deleted_flag) throw new TypeError(`files: ${String(fields.file_id)} is deleted already`);
-	if (!Number.isSafeInteger(ownerTimestamp) || ownerTimestamp <= Number(fields.owner_timestamp)) {
+	if (!Number.isSafeInteger(ownerTimestamp) || !Number.isSafeInteger(fields.owner_timestamp) || ownerTimestamp <= (fields.owner_timestamp as number)) {
 		throw new TypeError(`files: owner_timestamp ${ownerTimestamp} is not newer than the row's ${String(fields.owner_timestamp)}`);
 	}
 	if (row.sign_b64 != null && verifyRow('files', row, uploader.signPkey).status !== 'ok') {
-		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key: a stale or altered copy of the row`);
+		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key`);
 	}
 	const file = uploader.signRow('files', {
 		...fields,

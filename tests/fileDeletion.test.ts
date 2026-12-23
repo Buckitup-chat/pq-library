@@ -135,4 +135,21 @@ describe('buildFileDeletion', () => {
 		const { sign_b64: _unsigned, ...unsigned } = row;
 		expect(buildFileDeletion(ann, unsigned, T0 + 1).file.deleted_flag).toBe(true);
 	});
+
+	// chat's shape plug leaves an empty bytea[] as Postgres's text "{}".
+	it('a deleted row as the shape serves it verifies: chunk_sign_hashes "{}"', async () => {
+		const { server, ann, row } = await setup();
+		const { mutation } = buildFileDeletion(ann, row, T0 + 1);
+		expect((await server.transport.ingest([mutation], ann.sign)).kind).toBe('written');
+		const served = { ...storedFile(server, row.file_id), chunk_sign_hashes: '{}', deleted_flag: 't', owner_timestamp: String(T0 + 1) };
+		expect(verifyRow('files', served, ann.signPkey)).toEqual({ status: 'ok' });
+		expect(() => buildFileDeletion(ann, served, T0 + 2)).toThrow(/deleted already/);
+	});
+
+	it('refuses a row without a numeric owner_timestamp', async () => {
+		const { ann, row } = await setup();
+		const { sign_b64: _unsigned, ...unsigned } = row;
+		expect(() => buildFileDeletion(ann, { ...unsigned, owner_timestamp: null }, T0 + 1)).toThrow(/not newer/);
+		expect(() => buildFileDeletion(ann, { ...unsigned, owner_timestamp: 'x' }, T0 + 1)).toThrow(/not newer/);
+	});
 });

@@ -25,6 +25,9 @@ dist-tag.
 - `rows`: a `files` update's `original` carries `uploader_hash` next to
   `file_id`. The service reads the uploader from `original`, so every `files`
   update `rowMutation` built was refused with 400 `Invalid operation`.
+- `schema`: an empty `bytea[]` as the shape serves it (`"{}"`, which chat's
+  shape plug leaves as Postgres text) reads as an empty list, so a deleted
+  `files` row verifies.
 
 ## [1.8.0] - 2026-12-23
 
