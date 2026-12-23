@@ -3,7 +3,7 @@ import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckit
 import { createUserStorage } from '@buckitup/pq-client/storage';
 import { createOrigin, setOriginSetting, type OriginContext } from '@buckitup/pq-client/origins';
 import { canonicalPayload, rowMutation, rowSignableFields, toBase64, toBase64Unpadded, verifyRow } from '@buckitup/pq-client/rows';
-import { decodeContent, encodeContent, previewText, quoteSnapshot } from '@buckitup/pq-client/content';
+import { decodeContent, encodeContent, photoToWire, previewText, quoteSnapshot, type ContentPart } from '@buckitup/pq-client/content';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 import { sendMessage } from '@buckitup/pq-client/dialogSend';
 import { createCardCache, type CardCache, type CardRead } from '@buckitup/pq-client/cardCache';
@@ -25,6 +25,7 @@ import {
 	openContactReviews,
 	openReviewKey,
 	parseReviewContent,
+	sealReviewContent,
 	publishContactsReview,
 	readContactReviews,
 	readReviewListKey,
@@ -34,6 +35,7 @@ import {
 	writeContactsReview,
 	type OpenedReview,
 	type ReviewContext,
+	type ReviewPhoto,
 	type ContactReviewListRow,
 	type ContactReviewRow,
 } from '@buckitup/pq-client/reviews';
@@ -87,7 +89,7 @@ const contactReads = async (ctx: ReviewContext, authorHash: string, listKey: Uin
 
 describe('review content', () => {
 	it('round-trips rating, text and place; a rating-only review carries 20..200 random bytes of padding', () => {
-		expect(parseReviewContent(buildReviewContent({ rating: 4, text: 'Good coffee', place: PLACE }))).toEqual({ rating: 4, text: 'Good coffee', place: PLACE });
+		expect(parseReviewContent(buildReviewContent({ rating: 4, text: 'Good coffee', place: PLACE }))).toEqual({ rating: 4, text: 'Good coffee', place: PLACE, photos: [] });
 		expect(JSON.parse(buildReviewContent({ rating: 5, text: 'ok' }))).toEqual([5, '', 'ok']);
 		for (let i = 0; i < 20; i++) {
 			const [rating, padding, text] = JSON.parse(buildReviewContent({ rating: 3, text: '' }));
@@ -103,6 +105,7 @@ describe('review content', () => {
 			rating: 2,
 			text: 'meh',
 			place: { googlePlaceId: '', appPlaceId: 'p_1', name: 'Cafe', address: 'Main St 1' },
+			photos: [],
 		});
 		expect(parseReviewContent(JSON.stringify([2, '', 'meh', { tag: 'x' }])).place).toBeNull();
 		expect(parseReviewContent(JSON.stringify([2, '', 'meh', { place: ['only', 'three', 'items'] }])).place).toBeNull();
@@ -114,6 +117,87 @@ describe('review content', () => {
 			expect(() => buildReviewContent({ rating: rating as number, text: 'x' })).toThrow(TypeError);
 		}
 		for (const json of ['{', '{"a":1}', '[5, ""]', '[5, "", 7]']) expect(() => parseReviewContent(json)).toThrow(ReviewContentError);
+	});
+});
+
+const photo = (n: number, extra: Partial<ReviewPhoto> = {}): ReviewPhoto => ({
+	kind: 'image',
+	widthAspect: 4,
+	heightAspect: 3,
+	thumbHashB64: 'k0oGLQaSVsN0BVhn2oq2Z5SQUQcZ',
+	name: `photo${n}.jpg`,
+	size: 48_213 + n,
+	mimeType: 'image/jpeg',
+	createdAt: 1_800_000_000 + n,
+	fileId: 'f_' + String(n % 10).repeat(32),
+	encSecretB64: toBase64(new Uint8Array(32).fill(n)),
+	...extra,
+});
+
+/** The photo's wire tuple with position `at` replaced. */
+const imageWith = (p: ReviewPhoto, at: number, value: unknown) => {
+	const tuple = [...(photoToWire(p) as { image: unknown[] }).image];
+	tuple[at] = value;
+	return { image: tuple };
+};
+
+describe('review photos', () => {
+	it('go after the place as {"image": [...]} elements, in order, and leave the elements before them as they were; none is []', () => {
+		const photos = [photo(1), photo(2)];
+		const wire = JSON.parse(buildReviewContent({ rating: 4, text: 'Good coffee', place: PLACE, photos }));
+		// Rating, padding, text and place keep their positions: a reader from before photos reads them as before.
+		expect(wire.slice(0, 4)).toEqual(JSON.parse(buildReviewContent({ rating: 4, text: 'Good coffee', place: PLACE })));
+		expect(wire.slice(4).map((element: object) => Object.keys(element))).toEqual([['image'], ['image']]);
+		// Each element is the message image part as content decodes it.
+		expect(wire.slice(4).flatMap((element: unknown) => decodeContent(JSON.stringify(element)))).toEqual(photos);
+		expect(parseReviewContent(JSON.stringify(wire))).toEqual({ rating: 4, text: 'Good coffee', place: PLACE, photos });
+
+		// Without a place the photos start at the fourth element, which a reader from before photos reads as no place.
+		const noPlace = buildReviewContent({ rating: 3, text: '', photos });
+		expect(JSON.parse(noPlace)[3]).not.toHaveProperty('place');
+		expect(parseReviewContent(noPlace)).toMatchObject({ place: null, photos });
+
+		expect(JSON.parse(buildReviewContent({ rating: 5, text: 'ok', photos: [] }))).toEqual([5, '', 'ok']);
+		expect(parseReviewContent(JSON.stringify([5, '', 'ok', { place: ['', 'p_1', 'A', 'B'] }])).photos).toEqual([]);
+	});
+
+	it('a photo that is not a well-formed image part is refused on write, and skipped on read as it is on the wire', () => {
+		const bad: unknown[] = [
+			photo(1, { fileId: 'f_short' }),
+			photo(1, { fileId: 'F_' + 'a'.repeat(32) }),
+			photo(1, { encSecretB64: 'c2VjcmV0' }),
+			photo(1, { size: -1 }),
+			photo(1, { size: 1.5 }),
+			photo(1, { widthAspect: 0 }),
+			photo(1, { name: 7 as unknown as string }),
+			photo(1, { createdAt: Number.NaN }),
+			photo(1, { rest: 'ab' as unknown as unknown[] }),
+			photo(1, { rest: 5 as unknown as unknown[] }),
+			photo(1, { rest: [BigInt(1)] }),
+			{ ...photo(1), kind: 'file' },
+			{ kind: 'inline_image', widthAspect: 1, heightAspect: 1, thumbHashB64: '', name: 'a', size: 1, mimeType: 'image/png', createdAt: 1, dataB64: 'AA==' },
+			null,
+		];
+		for (const b of bad) expect(() => buildReviewContent({ rating: 3, text: 'x', photos: [photo(2), b as ReviewPhoto] })).toThrow(/a photo must be/);
+		// A null tail is none, as the message encoder takes it; a tail of JSON values is kept.
+		expect(parseReviewContent(buildReviewContent({ rating: 3, text: 'x', photos: [photo(2, { rest: null as unknown as unknown[] })] })).photos).toEqual([photo(2)]);
+		expect(parseReviewContent(buildReviewContent({ rating: 3, text: 'x', photos: [photo(2, { rest: [1, 'a', [true, null], { k: 2 }] })] })).photos).toEqual([photo(2, { rest: [1, 'a', [true, null], { k: 2 }] })]);
+
+		const good = photo(2);
+		const wire = [
+			3, '', 'x', { place: ['', 'p_1', 'A', 'B'] },
+			imageWith(good, 7, 'f_short'),
+			imageWith(good, 8, 'c2VjcmV0'),
+			imageWith(good, 4, 'big'),
+			// The message decoder would read these as aspect 1 and name "7".
+			imageWith(good, 0, 0),
+			imageWith(good, 3, 7),
+			{ image: ['truncated'] },
+			{ ...(photoToWire(good) as object), extra: 1 },
+			JSON.parse(encodeContent([{ ...good, kind: 'file' } as unknown as ContentPart])),
+			photoToWire(good),
+		];
+		expect(parseReviewContent(JSON.stringify(wire))).toEqual({ rating: 3, text: 'x', place: { googlePlaceId: '', appPlaceId: 'p_1', name: 'A', address: 'B' }, photos: [good] });
 	});
 });
 
@@ -211,6 +295,7 @@ describe('contacts-only reviews over the server', () => {
 			rating: 5,
 			text: 'Great',
 			place: PLACE,
+			photos: [],
 			contactsOnly: true,
 			ownerTimestamp: first.review.owner_timestamp,
 			edited: false,
@@ -250,6 +335,81 @@ describe('contacts-only reviews over the server', () => {
 		const refused = await server.transport.ingest([stale.mutation], author.sign);
 		expect(refused).toMatchObject({ kind: 'rejected' });
 		await expect(buildReviewEdit(author, again.review, newReviewListKey(), { rating: 2, text: 'x', ownerTimestamp: again.review.owner_timestamp })).rejects.toThrow(TypeError);
+	});
+
+	it('photos: the contact reads them with the author as uploader; an edit replaces them, keeps them when left out, removes them on []', async () => {
+		const { server, originHash, author, bob, ctx, ctxOf } = await setup();
+		const first = await written(ctx, { originHash, rating: 5, text: 'Great', place: PLACE, photos: [photo(1), photo(2)] });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+		const reads = async () => (await contactReads(ctxOf(bob), author.userHash, loaded.keys.key)).reviews;
+		const fromAuthor = (...photos: ReviewPhoto[]) => photos.map((p) => ({ ...p, uploaderHash: author.userHash }));
+		const edit = async (change: Parameters<typeof editReview>[2]) => expect((await editReview(ctx, first.review.review_hash, change)).kind).toBe('written');
+
+		expect(await reads()).toMatchObject([{ rating: 5, text: 'Great', place: PLACE, photos: fromAuthor(photo(1), photo(2)) }]);
+
+		await edit({ rating: 4, text: 'Great', place: PLACE, photos: [photo(3)] });
+		const [replaced] = await reads();
+		expect(replaced).toMatchObject({ edited: true, photos: fromAuthor(photo(3)) });
+
+		// What a reader opened goes back as it is: uploaderHash is not on the wire.
+		await edit({ rating: 4, text: 'Great', photos: replaced.photos });
+		expect((await reads())[0].photos).toEqual(fromAuthor(photo(3)));
+
+		// Left out, the photos stay; the place does not (the change is the content, but for the photos).
+		await edit({ rating: 3, text: 'Fine' });
+		expect((await reads())[0]).toMatchObject({ rating: 3, text: 'Fine', place: null, photos: fromAuthor(photo(3)) });
+
+		await edit({ rating: 3, text: 'Fine', photos: [] });
+		expect((await reads())[0].photos).toEqual([]);
+
+		// A bad photo is refused before anything is read or written.
+		const requests = server.requests.length;
+		await expect(editReview(ctx, first.review.review_hash, { rating: 3, text: 'x', photos: [photo(4, { fileId: 'f_x' })] })).rejects.toThrow(TypeError);
+		expect(server.requests.length).toBe(requests);
+	});
+
+	it('a first review with a bad photo, origin or clock is refused before the list key is made', async () => {
+		const { server, originHash, ctx } = await setup();
+		const requests = server.requests.length;
+		await expect(writeContactsReview(ctx, { originHash, rating: 5, text: 'x', photos: [photo(1, { fileId: 'f_x' })] })).rejects.toThrow(TypeError);
+		// A tail JSON cannot write would fail only at the build, after the key.
+		await expect(writeContactsReview(ctx, { originHash, rating: 5, text: 'x', photos: [photo(1, { rest: [BigInt(1)] })] })).rejects.toThrow(TypeError);
+		await expect(writeContactsReview(ctx, { originHash: 'u_bad', rating: 5, text: 'x' })).rejects.toThrow(TypeError);
+		await expect(writeContactsReview({ ...ctx, now: () => 0 }, { originHash, rating: 5, text: 'x' })).rejects.toThrow(TypeError);
+		expect(server.requests.length).toBe(requests);
+		expect((await loadReviewListKey(ctx.storage)).kind).toBe('absent');
+	});
+
+	it('an edit leaving photos out: a tip under another key is undecryptable unless photos are given; a tip that opens keeps the photos this build reads', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const first = await written(ctx, { originHash, rating: 3, text: 'Fine', photos: [photo(1)] });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+		const reviewKey = await openReviewKey(loaded.keys.key, first.list.password_b64!);
+		const tip = () => server.tables.get('contact_review')!.get(first.review.review_hash)! as unknown as ContactReviewRow;
+
+		const foreign = await buildReviewEdit(author, first.review, newReviewListKey(), { rating: 1, text: 'x', ownerTimestamp: ctx.now!() });
+		expect((await server.transport.ingest([foreign.mutation], author.sign)).kind).toBe('written');
+		expect(await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again' })).toMatchObject({ kind: 'undecryptable' });
+		expect((await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again', photos: [photo(2)] })).kind).toBe('written');
+
+		/** A revision of the tip whose content, sealed under the review key, is `content`, then an edit leaving photos out. */
+		const editOver = async (content: unknown[] | string) => {
+			const edit = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
+			const row = author.signRow('contact_review', { ...edit, content_b64: await sealReviewContent(reviewKey, typeof content === 'string' ? content : JSON.stringify(content)) });
+			expect((await server.transport.ingest([rowMutation('contact_review', row, 'update')], author.sign)).kind).toBe('written');
+			expect((await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Mended' })).kind).toBe('written');
+			return (await contactReads(ctx, author.userHash, loaded.keys.key)).reviews[0];
+		};
+		const fromAuthor = (p: ReviewPhoto) => ({ ...p, uploaderHash: author.userHash });
+		// Not a review (a rating of a newer build): mended, its photo kept.
+		expect(await editOver([9, '', 'not a rating', photoToWire(photo(3))])).toMatchObject({ rating: 4, text: 'Mended', photos: [fromAuthor(photo(3))] });
+		// An image element this build does not admit is gone after the edit.
+		expect((await editOver([3, '', 'ok', imageWith(photo(4), 0, 0), photoToWire(photo(5))])).photos).toEqual([fromAuthor(photo(5))]);
+		// Not JSON, or not an array: nothing to keep.
+		expect((await editOver('not json')).photos).toEqual([]);
+		expect((await editOver(JSON.stringify({ image: (photoToWire(photo(6)) as { image: unknown[] }).image }))).photos).toEqual([]);
 	});
 
 	it('a deleted review is hidden from the contact; the list row is marked deleted; deleting again writes nothing', async () => {
@@ -392,9 +552,12 @@ describe('contacts-only reviews over the server', () => {
 		expect((await written(ctx, { originHash, rating: 5, text: 'x' })).listKeyCreated).toBe(false);
 	});
 
-	it('an edit beaten by another device\'s edit at an older timestamp (parent_sign_hash refused) re-reads the tip and chains on it', async () => {
+	it('an edit beaten by another device\'s edit at an older timestamp (parent_sign_hash refused) re-reads the tip and chains on it, keeping that tip\'s photos', async () => {
 		const { server, originHash, author, ctx } = await setup();
 		const first = await written(ctx, { originHash, rating: 3, text: 'Fine' });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+		const reviewKey = await openReviewKey(loaded.keys.key, first.list.password_b64!);
 		ctx.now!();
 		ctx.now!(); // room for the other device's timestamp between the tip's and ours
 		const others: ContactReviewRow[] = [];
@@ -406,7 +569,7 @@ describe('contacts-only reviews over the server', () => {
 				ingest: async (mutations, sign, opts) => {
 					if (!others.length) {
 						const ours = (mutations[0] as { changes: Record<string, unknown> }).changes;
-						const other = await buildReviewEdit(author, first.review, newReviewListKey(), { rating: 1, text: 'Other device', ownerTimestamp: Number(ours.owner_timestamp) - 1 });
+						const other = await buildReviewEdit(author, first.review, reviewKey, { rating: 1, text: 'Other device', photos: [photo(5)], ownerTimestamp: Number(ours.owner_timestamp) - 1 });
 						expect((await server.transport.ingest([other.mutation], author.sign)).kind).toBe('written');
 						others.push(other.review);
 					}
@@ -421,6 +584,8 @@ describe('contacts-only reviews over the server', () => {
 		expect(outcomes[0]).toMatchObject({ kind: 'rejected', rejection: { kind: 'validation', details: { parent_sign_hash: ['does not match current version'] } } });
 		expect(edited).toMatchObject({ kind: 'written', review: { parent_sign_hash: others[0].sign_hash } });
 		expect(server.tables.get('contact_review')!.get(first.review.review_hash)!.sign_hash).toBe(edited.kind === 'written' && edited.review.sign_hash);
+		// Photos left out are the ones of the tip the retry chains on, not of the one first read.
+		expect((await contactReads(ctx, author.userHash, loaded.keys.key)).reviews).toMatchObject([{ text: 'Mine', photos: [{ fileId: photo(5).fileId }] }]);
 	});
 
 	it('rotation re-seals a list row another device wrote under the old key after the rotation read the rows', async () => {
@@ -832,7 +997,7 @@ describe('forged and misbound rows', () => {
 describe('groupReviewsByPlace', () => {
 	it('groups by Google place id, else the app place id, else the origin', () => {
 		const review = (reviewHash: string, originHash: string, place: OpenedReview['place']): OpenedReview => ({
-			reviewHash, originHash, authorHash: 'u_a', rating: 5, text: '', place, contactsOnly: true, ownerTimestamp: 1, edited: false, signHash: 's',
+			reviewHash, originHash, authorHash: 'u_a', rating: 5, text: '', place, photos: [], contactsOnly: true, ownerTimestamp: 1, edited: false, signHash: 's',
 		});
 		const groups = groupReviewsByPlace([
 			review('r1', 'o1', { googlePlaceId: 'G1', appPlaceId: 'p_1', name: 'A', address: '' }),
