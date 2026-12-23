@@ -66,7 +66,10 @@ export interface ReviewContentInput {
 	/** '' for a rating-only review. */
 	text: string;
 	place?: ReviewPlace | null;
-	/** In order; absent or empty for none. editReview keeps the current photos when left out and removes them on []; the builders write what they are given. */
+	/**
+	 * In order. Left out: none for writeContactsReview, buildContactsReview and
+	 * buildReviewEdit; the tip's photos for editReview, where [] removes them.
+	 */
 	photos?: readonly ReviewPhoto[];
 }
 
@@ -333,7 +336,8 @@ export interface ReviewEditInput extends ReviewContentInput {
 /**
  * A new revision of the author's review: new content under the same review
  * key, parent_sign_hash = the tip's sign_hash, a newer owner_timestamp. The
- * signature covers the whole merged row, the unchanged fields included.
+ * signature covers the whole merged row, the unchanged fields included. The
+ * content is the input as given: photos and place left out are none.
  */
 export const buildReviewEdit = async (
 	author: IdentityHandle,
@@ -884,6 +888,7 @@ export type WriteContactsReview =
  * too: the key is stored even when the review is not), send the new key to
  * the author's contacts (sendReviewListKey). An incomplete write carries the
  * built rows to resend. `nonce` goes with the review insert (publishContactsReview).
+ * Photos left out are none. The content is checked before the key is made.
  */
 export const writeContactsReview = async (
 	ctx: ReviewContext,
@@ -892,6 +897,8 @@ export const writeContactsReview = async (
 ): Promise<WriteContactsReview> => {
 	assertContext(ctx);
 	if (opts.nonce !== undefined) assertWriteNonce(opts.nonce);
+	// Before the key: a first review refused here must not leave a stored key nobody is told to send.
+	assertReviewContentInput(input);
 	const key = await ensureReviewListKey(ctx.storage, () => nowOf(ctx));
 	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key, listKeyCreated: false };
 	const listKeyCreated = key.kind === 'created';
@@ -961,8 +968,10 @@ const isStaleBase = (rejection: WriteRejection) =>
  * Edits the identity's review: reads the tip and the list row, opens the
  * review key with the stored review list key, writes the new revision. A
  * stale base (another device edited meanwhile) is re-read and retried.
- * `photos` left out keeps the tip's photos, `[]` removes them; the rest of
- * the content is the change as given (no place for none).
+ * Photos: left out keeps the tip's photos (those this build reads; none when
+ * the tip opens but is not a review), `[]` removes them. Place: left out
+ * removes it. The rest of the content is the change as given. A tip that does
+ * not open under the review key is `undecryptable` unless photos are given.
  */
 export const editReview = async (ctx: ReviewContext, reviewHash: string, change: ReviewContentInput): Promise<ReviewWrite> => {
 	assertContext(ctx);
@@ -979,13 +988,15 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 	for (let attempt = 1; ; attempt++) {
 		if (current.kind !== 'found') return { kind: current.kind, detail: current };
 		if (current.row.deleted_flag) return { kind: 'deleted' };
-		// Photos left out are the tip's, read again with each tip.
+		// Photos left out are the tip's, read again with each tip. A tip that
+		// opens but is not a review has none to keep, and the edit mends it.
 		let photos = change.photos;
 		if (photos === undefined) {
 			try {
 				photos = (await openReviewContent(opened.reviewKey, current.row.content_b64 ?? '')).photos;
 			} catch (error) {
-				return { kind: 'undecryptable', detail: error };
+				if (!(error instanceof ReviewContentError)) return { kind: 'undecryptable', detail: error };
+				photos = [];
 			}
 		}
 		const { review } = await buildReviewEdit(ctx.identity, current.row, opened.reviewKey, {

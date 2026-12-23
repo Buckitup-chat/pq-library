@@ -11,11 +11,15 @@ dist-tag.
 - `reviews`: photos. `photos` in `ReviewContentInput`, `ReviewContent` and
   `OpenedReview` (`[]` when absent): message `image` parts (`ReviewPhoto`),
   uploaded with `uploadFileChunks` as for a message, written after the place
-  as one `{"image": [...]}` element each. A reader from before photos still
-  reads rating, text and place. A malformed photo is skipped on read and
-  refused on write; an opened photo carries the author as `uploaderHash`.
-  `editReview` keeps the photos when `photos` is left out and removes them
-  on `[]`. See [Reviews](docs/reviews.md#photos).
+  as one `{"image": [...]}` element each. This module from 1.8.0 on still
+  reads rating, text and place of such a review; the chat server's LiveView
+  reader on its `main` (exactly three elements) does not, as with a place.
+  A malformed photo is skipped on read and refused on write, before
+  `writeContactsReview` makes a list key; an opened photo carries the author
+  as `uploaderHash`. `editReview` keeps the photos it reads when `photos` is
+  left out and removes them on `[]`; a place left out is removed, as before.
+  An editor on 1.8.0 drops the photos on any edit: upgrade every device that
+  edits. See [Reviews](docs/reviews.md#photos).
 - `content`: `isImageFileRef` (an image part with a valid file id, key, size
   and layout) and `imagePartFromWire` (one `{"image": [...]}` element held to
   that, nothing coerced). Message decoding is unchanged.

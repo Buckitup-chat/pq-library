@@ -59,9 +59,15 @@ held to its wire form (`imagePartFromWire`, `isImageFileRef` in `content`):
 one `image` key, file id `f_` + 32 hex, a 32-byte key, an integer size,
 positive aspects, string name, MIME type and ThumbHash, nothing coerced as the
 message decoder does. One that is not is skipped and the rest of the review
-reads; the builders throw `TypeError` on the same photo. A reader from before photos reads rating, text and place
-as before: they keep their positions, and each photo is one more element it
-ignores.
+reads; the builders throw `TypeError` on the same photo.
+
+Photos keep rating, padding, text and place at their positions, so a decoder
+that reads those and ignores further elements, as the contract asks (this
+module from 1.8.0 on), reads a review with photos as before. One that wants
+exactly three elements does not read it, as it already does not read one with
+a place: the chat server's own LiveView reader
+(`ChatWeb.ElectricLive.ReviewContent.decode`) on its `main` does so, and
+reads further elements on `feat/review-contacts-only`.
 
 ### Photos
 
@@ -80,6 +86,17 @@ carries the author as `uploaderHash`, the uploader whose manifest to accept.
   author as uploader.
 - A photo an edit or a deletion leaves out stays on the server; the review no
   longer names it.
+- Photos and edits: `editReview` with `photos` left out keeps the tip's
+  photos, `[]` removes them; a place left out is removed, as before. Only the
+  photos this build reads are kept: an `image` element it skips (a newer
+  layout, say) is gone after the edit. A tip that opens but is not a review
+  keeps no photos and the edit goes through; one that does not open under the
+  review key is `undecryptable` unless `photos` is given.
+  `writeContactsReview`, `buildContactsReview` and `buildReviewEdit` write
+  no photos when they are left out.
+- An editor from before photos (1.8.0) rebuilds the content from rating, text
+  and place and drops the photos on any edit: upgrade every device that edits
+  reviews before writing photos.
 
 ## Context
 
@@ -101,8 +118,8 @@ The reading calls (`readReviewListKey`, `readContactReviews`) need only
 
 | Call | Writes |
 | --- | --- |
-| `writeContactsReview(ctx, { originHash, rating, text, place?, photos? }, { nonce? })` | the list key first when the author has none (`listKeyCreated`), then the review and its list row |
-| `editReview(ctx, reviewHash, { rating, text, place?, photos? })` | a new revision under the same review key: the content it is given, except that `photos` left out keeps the tip's photos (read again on a retry) and `[]` removes them; a place left out is removed; `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
+| `writeContactsReview(ctx, { originHash, rating, text, place?, photos? }, { nonce? })` | the content is checked first (`TypeError`), then the list key when the author has none (`listKeyCreated`), then the review and its list row; photos left out are none |
+| `editReview(ctx, reviewHash, { rating, text, place?, photos? })` | a new revision under the same review key: the content it is given, except that `photos` left out keeps the tip's photos (read again on a retry; see [Photos](#photos)) and `[]` removes them; a place left out is removed, unchanged; `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
 | `deleteReview(ctx, reviewHash)` | the review with `deleted_flag`, then the list row with `deleted_flag`; calling it again finishes an incomplete deletion |
 
 A deleted revision keeps its `content_b64` and the list row its `password_b64`:

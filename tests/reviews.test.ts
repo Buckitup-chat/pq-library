@@ -25,6 +25,7 @@ import {
 	openContactReviews,
 	openReviewKey,
 	parseReviewContent,
+	sealReviewContent,
 	publishContactsReview,
 	readContactReviews,
 	readReviewListKey,
@@ -170,6 +171,8 @@ describe('review photos', () => {
 			photo(1, { widthAspect: 0 }),
 			photo(1, { name: 7 as unknown as string }),
 			photo(1, { createdAt: Number.NaN }),
+			photo(1, { rest: 'ab' as unknown as unknown[] }),
+			photo(1, { rest: 5 as unknown as unknown[] }),
 			{ ...photo(1), kind: 'file' },
 			{ kind: 'inline_image', widthAspect: 1, heightAspect: 1, thumbHashB64: '', name: 'a', size: 1, mimeType: 'image/png', createdAt: 1, dataB64: 'AA==' },
 			null,
@@ -358,6 +361,35 @@ describe('contacts-only reviews over the server', () => {
 		const requests = server.requests.length;
 		await expect(editReview(ctx, first.review.review_hash, { rating: 3, text: 'x', photos: [photo(4, { fileId: 'f_x' })] })).rejects.toThrow(TypeError);
 		expect(server.requests.length).toBe(requests);
+	});
+
+	it('a first review with a bad photo is refused before the list key is made', async () => {
+		const { server, originHash, ctx } = await setup();
+		const requests = server.requests.length;
+		await expect(writeContactsReview(ctx, { originHash, rating: 5, text: 'x', photos: [photo(1, { fileId: 'f_x' })] })).rejects.toThrow(TypeError);
+		expect(server.requests.length).toBe(requests);
+		expect((await loadReviewListKey(ctx.storage)).kind).toBe('absent');
+	});
+
+	it('an edit leaving photos out: a tip under another key is undecryptable unless photos are given; a tip that opens but is not a review is mended', async () => {
+		const { server, originHash, author, ctx } = await setup();
+		const first = await written(ctx, { originHash, rating: 3, text: 'Fine', photos: [photo(1)] });
+		const loaded = await loadReviewListKey(ctx.storage);
+		if (loaded.kind !== 'found') throw new Error('no key');
+		const reviewKey = await openReviewKey(loaded.keys.key, first.list.password_b64!);
+		const tip = () => server.tables.get('review')!.get(first.review.review_hash)! as unknown as ReviewRow;
+
+		const foreign = await buildReviewEdit(author, first.review, newReviewListKey(), { rating: 1, text: 'x', ownerTimestamp: ctx.now!() });
+		expect((await server.transport.ingest([foreign.mutation], author.sign)).kind).toBe('written');
+		expect(await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again' })).toMatchObject({ kind: 'undecryptable' });
+		expect((await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again', photos: [photo(2)] })).kind).toBe('written');
+
+		// A revision whose content opens under the review key but is not a review.
+		const { sign_b64: _sign, sign_hash: _hash, ...fields } = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
+		const broken = author.signRow('review', { ...fields, content_b64: await sealReviewContent(reviewKey, '[9, "", "not a rating"]') });
+		expect((await server.transport.ingest([rowMutation('review', broken, 'update')], author.sign)).kind).toBe('written');
+		expect((await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Mended' })).kind).toBe('written');
+		expect((await contactReads(ctx, author.userHash, loaded.keys.key)).reviews).toMatchObject([{ rating: 4, text: 'Mended', photos: [] }]);
 	});
 
 	it('a deleted review is hidden from the contact; the list row is marked deleted; deleting again writes nothing', async () => {

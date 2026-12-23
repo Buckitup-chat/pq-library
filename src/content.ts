@@ -19,8 +19,6 @@
 // sign_hash) pin the exact revision for the jump-to-original affordance; the
 // snapshot stays frozen at citation time regardless of later edits.
 
-import { isFileId } from './fileCrypto.js';
-
 /** Positions past the ones this build knows, from a newer build (07: fields
  * are append-only): kept, so re-encoding — a quote's snapshot above all —
  * loses nothing. Absent when the envelope had no such tail. */
@@ -698,12 +696,16 @@ export const fileRefsOf = (part: ContentPart): FileRef[] => {
 /** The wire element of a photo part (`{"image": …}` or `{"inline_image": …}`), as photoFromWire and imagePartFromWire read it. */
 export const photoToWire = (photo: AvatarPhoto): unknown => encodePart(photo);
 
+/** A file id as the server CHECK admits it: ^f_[a-f0-9]{32}$. */
+export const isFileId = (s: unknown): s is string => typeof s === 'string' && /^f_[a-f0-9]{32}$/.test(s);
+
 const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
 
 /**
  * An out-of-band image whose fields hold what a download needs and what a
  * layout draws: a file id, a 32-byte key, an integer size, positive aspects,
- * string name, MIME type and ThumbHash. Stricter than the message decoder,
+ * string name, MIME type and ThumbHash, a tail (`rest`) that is an array if
+ * any. Stricter than the message decoder,
  * which coerces; for content that refuses a malformed photo outright.
  */
 export const isImageFileRef = (part: unknown): part is ImagePart => {
@@ -715,7 +717,8 @@ export const isImageFileRef = (part: unknown): part is ImagePart => {
 		&& Number.isSafeInteger(p.size) && (p.size as number) >= 0
 		&& typeof p.name === 'string' && typeof p.mimeType === 'string' && typeof p.thumbHashB64 === 'string'
 		&& Number.isFinite(p.createdAt)
-		&& isPositive(p.widthAspect) && isPositive(p.heightAspect);
+		&& isPositive(p.widthAspect) && isPositive(p.heightAspect)
+		&& (p.rest === undefined || Array.isArray(p.rest));
 };
 
 /**
