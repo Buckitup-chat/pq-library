@@ -1,7 +1,8 @@
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
 import { createTransport, type Mutation } from '@buckitup/pq-client/transport';
-import { SIGNABLE, toBase64Url, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
+import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckitup/pq-client/identity';
+import { rowMutation, SIGNABLE, toBase64Url, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
 import { userHashOf, verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -491,3 +492,11 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		rows:(table) => [...(tables.get(table)?.values() ?? [])],
 	};
 }
+
+/** A fresh identity whose card the server has stored. */
+export const identityOn = async (server: FakePqServer, name: string): Promise<IdentityHandle> => {
+	const me = openIdentity(generateIdentityKeys());
+	const outcome = await server.transport.ingest([rowMutation('user_cards', me.userCard({ name, ownerTimestamp: 1 }))], me.sign);
+	if (outcome.kind !== 'written') throw new Error(`${name}'s card was not written: ${JSON.stringify(outcome)}`);
+	return me;
+};

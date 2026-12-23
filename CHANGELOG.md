@@ -8,12 +8,12 @@ dist-tag.
 
 ### Added
 
-- `fileUpload`: `buildFileDeletion(uploader, current, { ownerTimestamp? })`
-  marks the uploader's file deleted: the `files` row re-signed with
-  `deleted_flag = true`, empty `chunk_sign_hashes` and a strictly newer
-  `owner_timestamp`, returned as `{ file, mutation }`. `current` is the
-  stored row as the shape serves it or the manifest `uploadFileChunks`
-  returned. The server removes the chunks within about an hour; a chunk GET
+- `fileUpload`: `buildFileDeletion(uploader, row, ownerTimestamp)` marks the
+  uploader's file deleted: the `files` row re-signed with
+  `deleted_flag = true`, empty `chunk_sign_hashes` and `ownerTimestamp`,
+  which must be newer than the row's, returned as `{ file, mutation }`.
+  `row` is the stored row as the shape serves it or `manifest.modified` of
+  the manifest `uploadFileChunks` returned. The server removes the chunks within about an hour; a chunk GET
   answers 200 until then, then 404, never 410. See
   [Deleting a file](docs/file-upload.md#deleting-a-file).
 - `types` and `rows`: `FileRow`.

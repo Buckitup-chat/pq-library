@@ -131,12 +131,12 @@ await commitDurably(manifest);
 ## Deleting a file
 
 ```ts
-buildFileDeletion(uploader, current, { ownerTimestamp? }): { file, mutation }
+buildFileDeletion(uploader, row, ownerTimestamp): { file, mutation }
 ```
 
 `buildFileDeletion` marks the uploader's file deleted. It re-signs the `files`
-row with `deleted_flag = true`, an empty `chunk_sign_hashes` and a strictly
-newer `owner_timestamp`, and returns the signed row and the `files` update.
+row with `deleted_flag = true`, an empty `chunk_sign_hashes` and
+`ownerTimestamp`, and returns the signed row and the `files` update.
 The update's `original` carries `file_id` and `uploader_hash`: the service
 finds the row by `file_id` and takes the uploader whose key proof it checks
 from `original.uploader_hash`
@@ -147,14 +147,18 @@ pq-client up to 1.8.0 built `files` updates that way.
 | Argument | Meaning |
 | --- | --- |
 | `uploader` | The uploading identity (`userHash`, `signRow`); another identity's file throws `TypeError` |
-| `current` | The stored `files` row as the shape serves it (integers may be strings, booleans `t`/`f`), or the `manifest` `uploadFileChunks` returned |
-| `ownerTimestamp` | Optional. Must be newer than the row's, or it throws `TypeError`. By default the current Unix second, or the row's `owner_timestamp` + 1 when that is not newer |
+| `row` | The stored `files` row as the shape serves it (integers may be strings, booleans `t`/`f`), or `manifest.modified` of the manifest `uploadFileChunks` returned (an insert: `manifest.type === 'insert'` narrows the type). A row missing a signed column throws `TypeError` |
+| `ownerTimestamp` | Must be newer than the row's `owner_timestamp`, or it throws `TypeError` |
 
-A row that is deleted already throws `TypeError`. The SDK does not send the
-mutation; send it with the uploader's key proof:
+A row that is deleted already throws `TypeError`. The SDK reads no clock and
+does not send the mutation. Take the current Unix second, or the row's
+timestamp + 1 when that is not newer (a row written in milliseconds), and send
+the mutation with the uploader's key proof:
 
 ```ts
-const { mutation } = buildFileDeletion(identity, manifest);
+const nowSeconds = Math.floor(Date.now() / 1000);
+const row = storedRow; // or manifest.modified
+const { mutation } = buildFileDeletion(identity, row, Math.max(nowSeconds, Number(row.owner_timestamp) + 1));
 const outcome = await transport.ingest([mutation], identity.sign);
 ```
 

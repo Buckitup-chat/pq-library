@@ -845,7 +845,9 @@ manifest through its own write path; see
 ```ts
 import { buildFileDeletion } from '@buckitup/pq-client/fileUpload';
 
-const { mutation } = buildFileDeletion(identity, manifest); // or the stored files row
+// row: the stored files row, or manifest.modified
+const ownerTimestamp = Math.max(Math.floor(Date.now() / 1000), Number(row.owner_timestamp) + 1);
+const { mutation } = buildFileDeletion(identity, row, ownerTimestamp);
 await server.ingest([mutation], identity.sign);
 ```
 
