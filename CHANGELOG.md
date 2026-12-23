@@ -26,7 +26,7 @@ dist-tag.
   `file_id`. The service reads the uploader from `original`, so every `files`
   update `rowMutation` built was refused with 400 `Invalid operation`.
 
-## [1.8.0] - 2026-12-20
+## [1.8.0] - 2026-12-23
 
 ### Added
 
@@ -71,6 +71,24 @@ dist-tag.
   seed, in one read) and `prfVaultStored` (whether a vault's entries are on
   the device, without opening it).
 
+
+- `reviews`: photos. `photos` in `ReviewContentInput`, `ReviewContent` and
+  `OpenedReview` (`[]` when absent): message `image` parts (`ReviewPhoto`),
+  uploaded with `uploadFileChunks` as for a message, written after the place
+  as one `{"image": [...]}` element each. This module from 1.8.0 on still
+  reads rating, text and place of such a review, and the chat server's
+  LiveView reader reads its rating and text without the photos.
+  A malformed photo is skipped on read and refused on write, before
+  `writeContactsReview` makes a list key; an opened photo carries the author
+  as `uploaderHash`. `editReview` keeps the photos it reads when `photos` is
+  left out and removes them on `[]`; a place left out is removed, as before.
+  An editor without photo support drops the photos on any edit: upgrade every device that
+  edits. See [Reviews](docs/reviews.md#photos).
+- `content`: `isFileId` (a file id as the server admits it),
+  `isImageFileRef` (an image part with a valid file id, key, size, layout and
+  a JSON tail) and `imagePartFromWire` (one `{"image": [...]}` element held
+  to that, nothing coerced). Message decoding is unchanged.
+
 ### Changed
 
 - `messaging`: `prfVaultSource` lists the account it makes on the device's
@@ -109,6 +127,13 @@ dist-tag.
   writing it, and keep it through `@buckitup/pq-client/deviceAccounts`.
   Opening an account another frontend made (one account per browser across
   frontends) is a later step after that change.
+
+
+- `reviews`: `editReview` with `photos` left out now opens the current
+  version and returns `undecryptable` when it does not open under the review
+  key. Passing `photos` skips this.
+  `writeContactsReview` checks the whole input (origin, timestamp, content)
+  before it makes a list key.
 
 ### Fixed
 
