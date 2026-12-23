@@ -31,6 +31,63 @@ dist-tag.
 - `rows` and `schema`: the `contact_review` and `contact_review_list`
   relations (sign hashes `crvs_`, `crvls_`), as chat PR #1059 merged them;
   `ContactReviewRow` and `ContactReviewListRow` in `types`.
+
+- `deviceAccounts`: the device's list of accounts as a standard of the
+  library, in the format BuckitUp's app keeps (`pq-vaults-registry` and
+  `pq-vault-owner-<vaultId>` in the vault storage), so every BuckitUp
+  frontend of an origin sees the same accounts. `readDeviceAccounts`,
+  `rememberDeviceAccount`, `forgetDeviceAccount` and `renameDeviceAccount`
+  change the list under BuckitUp's app's Web Lock `pq-restore`
+  (`DEVICE_ACCOUNTS_LOCK`; not reentrant) and keep fields they do not know;
+  `withDeviceAccountsLock` runs several steps under it with a bounded wait
+  (`DeviceAccountsBusyError`), inside which changes pass `locking: 'held'`.
+  `readDeviceAccounts(storage, { visible: true })` reads the list as the app
+  shows it: a failed restore replaced by the entry it replaced, or left out
+  (`shownDeviceAccount`). See
+  [Accounts on this device](README.md#accounts-on-this-device).
+- `vault`: `readIdentityKeysWhole` (the keys and whether the vault holds a
+  seed, in one read) and `prfVaultStored` (whether a vault's entries are on
+  the device, without opening it).
+
+### Changed
+
+- `messaging`: `prfVaultSource` lists the account it makes on the device's
+  list, so BuckitUp's app on the same site signs in to it, and opens only
+  accounts it made itself (a source with nothing under `storageKey` has
+  nothing, whatever the list holds). It keeps JSON
+  `{"vault_id":…,"user_hash":…}` (`"keys_only":true` for `save()`'s keys)
+  under `storageKey`; a bare vault id (1.7.0) is read as before. `create()`
+  lists the account it makes (waiting at most 10 s for the list's lock;
+  when it cannot, `onDeviceListError`, and a later `load()` lists it);
+  `save(keys)` (keys only) never lists. `load()` opens the vault the list
+  shows for the account now (after a passkey change in the app, the new
+  one, which `vault_id` then remembers; never a vault it cannot open
+  here), else the remembered vault if it is still there; it lists a whole
+  account the list does not have unless its vault has an owner record (one
+  this library listed and the list no longer has). `clear()` first lists
+  such an account it would let go of (one prompt, best effort); `save()`
+  and `create()` leave it unlisted. When the account cannot be opened here, `load()` fails with
+  `DeviceAccountUnavailableError` (with a `reason`, described by
+  `describeIdentityError`), `has()` stays true and nothing is opened, made,
+  listed or dropped in its place. Only `save()`'s keys-only vault is ever
+  dropped by default, and only while the list has no entry for it;
+  `clear()` forgets the pointer and `save()` / `create()` make their vault
+  beside a kept one. `clear({ deleteAccount: true })`, under the list's
+  lock (bounded wait), drops a listed account's vault and entry only when
+  the vault's owner record names the account (or there is none and the
+  vault is the source's own), and fails unless the entry is gone; an
+  account the list does not have loses the source's own vault of it; the
+  vault the pointer remembers goes too; a vault gone already leaves only
+  the entry to remove. For the user's explicit decision only.
+  `IdentitySource.create`
+  takes an optional `{ name }`, which `startIdentity` passes, and
+  `IdentitySource.clear` an optional `{ deleteAccount }`.
+- BuckitUp's app (chat-frontend) still writes the list from its own copy;
+  to change there: read the list again under `withRestoreLock` before
+  writing it, and keep it through `@buckitup/pq-client/deviceAccounts`.
+  Opening an account another frontend made (one account per browser across
+  frontends) is a later step after that change.
+
 ### Fixed
 
 - `messaging`: `send` remembers the dialog key it saw or wrote for a pair

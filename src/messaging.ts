@@ -29,10 +29,13 @@ export {
 	exportKeys,
 	importKeys,
 	describeIdentityError,
+	DeviceAccountUnavailableError,
+	type DeviceAccountUnavailable,
 	type IdentitySource,
 	type ExportedKeys,
 	type PrfVaultSourceOptions,
 } from './identitySource.js';
+export { DeviceAccountsBusyError, readDeviceAccounts, renameDeviceAccount, type DeviceAccount } from './deviceAccounts.js';
 export { createStore, type ReadableStore, type WritableStore } from './store.js';
 export { openVenueInbox, type VenueInbox, type InboxState, type InboxThread, type OpenInboxOptions } from './venueInbox.js';
 export { openOwner, listOwnedVenues, type OwnerSession, type OwnerState, type OwnedVenue, type VenueList, type OpenOwnerOptions } from './venueOwner.js';
@@ -82,7 +85,10 @@ export interface MessagingClient {
 	startIdentity(source: IdentitySource, opts: { name: string }): Promise<StartIdentity>;
 	/** Write the identity's card unless the server already has a verified one. */
 	publishCard(identity: IdentityHandle, name: string): Promise<StartIdentityCard>;
-	/** Give the identity's card a new name. Cards are public: everyone who reads the card sees it. */
+	/**
+	 * Give the identity's card a new name. Cards are public: everyone who reads the card sees it.
+	 * The device's list of accounts keeps its own name; renameDeviceAccount changes it.
+	 */
 	renameCard(identity: IdentityHandle, name: string): Promise<RenameCard>;
 	/** Guest → venue, or venue → one guest. */
 	openChat(me: IdentityHandle, peerHash: string): ChatSession;
@@ -161,7 +167,7 @@ export function createMessagingClient(options: MessagingClientOptions): Messagin
 		async startIdentity(source, { name }) {
 			let keys = await source.load();
 			const created = !keys;
-			keys ??= source.create ? await source.create() : await saveNewKeys(source);
+			keys ??= source.create ? await source.create({ name }) : await saveNewKeys(source);
 			const identity = openIdentity(keys);
 			wipeIdentityKeys(keys);
 			return { identity, created, card: await publishCard(identity, name) };
