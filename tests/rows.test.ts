@@ -19,13 +19,7 @@ import {
 	type RowVerdict,
 } from '@buckitup/pq-client/rows';
 import { verifyMessageRow } from '@buckitup/pq-client/verifyDialogRow';
-
-const framed = (...values: string[]): number[] =>
-	values.flatMap((v) => {
-		const bytes = Array.from(new TextEncoder().encode(v));
-		const n = bytes.length;
-		return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff, ...bytes];
-	});
+import { framed } from './helpers/signedFixtures';
 
 const keypair = (seed: number) => ml_dsa87.keygen(new Uint8Array(32).fill(seed));
 const venue = keypair(1);
@@ -82,6 +76,8 @@ describe('generated schema tables', () => {
 			dialog_messages: 'dms_',
 			dialog_messages_versions: 'dms_',
 			origins: 'ors_',
+			contact_review: 'crvs_',
+			contact_review_list: 'crvls_',
 		});
 	});
 });

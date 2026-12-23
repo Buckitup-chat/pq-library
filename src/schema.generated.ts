@@ -116,6 +116,23 @@ export const SIGNABLE: Record<string, SignableSchema> = {
 		deleted_flag: 'bool',
 		owner_timestamp: 'int',
 	},
+	contact_review: {
+		review_hash: 'text',
+		origin_hash: 'text',
+		author_hash: 'text',
+		content_b64: 'binary',
+		deleted_flag: 'bool',
+		parent_sign_hash: 'text',
+		owner_timestamp: 'int',
+	},
+	contact_review_list: {
+		user_hash: 'text',
+		review_hash: 'text',
+		origin_hash: 'text',
+		password_b64: 'binary',
+		deleted_flag: 'bool',
+		owner_timestamp: 'int',
+	},
 };
 
 export const ENUM_VALUES: Record<string, Record<string, readonly string[]>> = {
@@ -129,4 +146,6 @@ export const SIGN_HASH_PREFIX: Record<string, string> = {
 	dialog_messages: 'dms_',
 	dialog_messages_versions: 'dms_',
 	origins: 'ors_',
+	contact_review: 'crvs_',
+	contact_review_list: 'crvls_',
 };

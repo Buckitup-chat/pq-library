@@ -48,7 +48,7 @@ import { createMessagingClient, memorySource, type ChatSession, type MessagingCl
 
 const MODULES = [
 	'identity', 'vault', 'rows', 'transport', 'dialogs', 'origins', 'vouch', 'storage', 'contactAccess', 'personas', 'deviceLink', 'fileUpload',
-	'derivedIdentity', 'notes', 'notesList', 'noteDialog', 'accountSeed', 'accountBackup', 'messaging',
+	'derivedIdentity', 'notes', 'notesList', 'noteDialog', 'accountSeed', 'accountBackup', 'messaging', 'reviews',
 ];
 
 const typesOnly = (transport: Transport, me: IdentityHandle) => {

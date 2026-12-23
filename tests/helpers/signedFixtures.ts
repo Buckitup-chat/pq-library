@@ -7,6 +7,14 @@ import { signFields, deriveSignHash, toBase64 } from '@buckitup/pq-client/signat
 
 type Row = Record<string, unknown>;
 
+/** Canonical payload bytes of `values`: each u32be(byte length) || UTF-8, as the server frames signed fields. */
+export const framed = (...values: string[]): number[] =>
+	values.flatMap((v) => {
+		const bytes = Array.from(new TextEncoder().encode(v));
+		const n = bytes.length;
+		return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff, ...bytes];
+	});
+
 export interface TestIdentity {
 	userHash: string;
 	signPkeyB64: string;

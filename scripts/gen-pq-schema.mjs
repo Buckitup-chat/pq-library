@@ -28,8 +28,10 @@ export const findChatRepo = () => {
 	return null;
 };
 
-// The relations this client signs or verifies. Backend-only schemas (reviews,
-// upload bookkeeping) are deliberately absent.
+// The relations this client signs or verifies. Backend-only schemas (public
+// reviews and their moderation pipeline, write tokens, upload bookkeeping) are
+// deliberately absent; `contact_review` and `contact_review_list` are here for
+// the contacts-only reviews of src/reviews.ts.
 const SCHEMA_FILES = [
 	'user_card.ex',
 	'user_storage.ex',
@@ -43,6 +45,8 @@ const SCHEMA_FILES = [
 	'vouch_token.ex',
 	'origin.ex',
 	'origin_setting.ex',
+	'contact_review.ex',
+	'contact_review_list.ex',
 ];
 
 const TYPE_MAP = {

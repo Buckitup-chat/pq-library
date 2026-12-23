@@ -6,7 +6,7 @@ import * as secp from '@noble/secp256k1';
 import { deriveSenderMsgKey, unwrapSenderMsgKey } from './dialogs.js';
 import { signRow, type SignedRow } from './rows.js';
 import { toBase64, toBytes } from './signature.js';
-import type { IngestEachOutcome, Mutation, RequestOptions, Transport } from './transport.js';
+import type { IngestEachOptions, IngestEachOutcome, Mutation, Transport } from './transport.js';
 import type { UserCardRow } from './types.js';
 import { userHashOf, verifyUserCard, type CardVerdict } from './verifyCard.js';
 
@@ -308,7 +308,7 @@ export const publishUserCard = (
 	transport: Pick<Transport, 'ingestEach'>,
 	identity: IdentityHandle,
 	row: UserCardRow,
-	opts?: RequestOptions,
+	opts?: IngestEachOptions,
 ): Promise<IngestEachOutcome> => {
 	if (row.user_hash !== identity.userHash) {
 		return Promise.reject(new Error('publishUserCard: the card belongs to another identity than the one proving it'));
