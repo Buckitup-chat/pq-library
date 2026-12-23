@@ -15,7 +15,7 @@ import { sha3_512 } from '@noble/hashes/sha3';
 import { abortableDelay } from './abortSignals.js';
 import { CHUNK_SIZE, chunkCountOf, chunkDataHash, encryptChunk } from './fileCrypto.js';
 import type { IdentityHandle } from './identity.js';
-import { rowMutation, signableFields, signRow, verifyRow, type RowMutation, type SignedRow } from './rows.js';
+import { rowMutation, rowSignableFields, signRow, verifyRow, type RowMutation, type SignedRow } from './rows.js';
 import { fromBase64, toBase64, toBytes } from './signature.js';
 import type { FileRow } from './types.js';
 
@@ -258,20 +258,25 @@ export const uploadFileChunks = async (opts: {
  * `files` update whose `original` carries file_id and uploader_hash. `row` is
  * the stored row as the shape serves it (integers may be strings, booleans
  * 't'/'f'), or `manifest.modified` of the manifest `uploadFileChunks`
- * returned. `ownerTimestamp` must be newer than the row's. The service changes
- * only deleted_flag, chunk_sign_hashes and owner_timestamp, verifies the
+ * returned. A row missing a signed column throws a TypeError naming it.
+ * `ownerTimestamp` must be newer than the row's. A row that carries sign_b64
+ * must verify under the uploader's key, so a stale or altered copy fails here
+ * rather than with the service's 422. The service's delete changeset sets
+ * deleted_flag, chunk_sign_hashes, owner_timestamp and sign_b64, verifies the
  * signature over the whole row under the stored uploader's key, and wants the
  * uploader's key proof: send the mutation with
  * `transport.ingest([mutation], uploader.sign)`.
  */
 export const buildFileDeletion = (
-	uploader: Pick<IdentityHandle, 'userHash' | 'signRow'>,
+	uploader: Pick<IdentityHandle, 'userHash' | 'signPkey' | 'signRow'>,
 	row: Record<string, unknown>,
 	ownerTimestamp: number,
 ): { file: SignedRow<FileRow>; mutation: RowMutation } => {
-	const fields = signableFields('files', row);
-	if (!fields) throw new TypeError('files: the row lacks a signed column');
+	const fields = rowSignableFields('files', row);
 	if (fields.uploader_hash !== uploader.userHash) throw new TypeError(`files: ${String(fields.file_id)} belongs to another uploader`);
+	if (row.sign_b64 != null && verifyRow('files', row, uploader.signPkey).status !== 'ok') {
+		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key: a stale or altered copy of the row`);
+	}
 	if (fields.deleted_flag) throw new TypeError(`files: ${String(fields.file_id)} is deleted already`);
 	if (!Number.isSafeInteger(ownerTimestamp) || ownerTimestamp <= Number(fields.owner_timestamp)) {
 		throw new TypeError(`files: owner_timestamp ${ownerTimestamp} is not newer than the row's ${String(fields.owner_timestamp)}`);

@@ -13,8 +13,10 @@ dist-tag.
   `deleted_flag = true`, empty `chunk_sign_hashes` and `ownerTimestamp`,
   which must be newer than the row's, returned as `{ file, mutation }`.
   `row` is the stored row as the shape serves it or `manifest.modified` of
-  the manifest `uploadFileChunks` returned. The server removes the chunks within about an hour; a chunk GET
-  answers 200 until then, then 404, never 410. See
+  the manifest `uploadFileChunks` returned; a row that carries `sign_b64`
+  must verify under the uploader's key. The server removes the chunks on its
+  hourly collection while it runs; until then a chunk GET answers 200, then
+  404, never 410. See
   [Deleting a file](docs/file-upload.md#deleting-a-file).
 - `types` and `rows`: `FileRow`.
 

@@ -139,9 +139,8 @@ export const verifyRow = (
 };
 
 // An update's `original`: the table's primary key (the service's writer refuses
-// an update without it) plus every column the service's ingest check reads
-// from `original` — the owner whose key proof it verifies and whose chain the
-// write gate checks. chat's File.Validation.file_allowed reads
+// an update without it) plus the fields the service's per-shape check reads
+// from `original`. chat's File.Validation.file_allowed reads
 // original.uploader_hash, so a `files` update without it is 400 "Invalid operation".
 const MUTATION_KEYS: Record<string, readonly string[]> = {
 	user_cards: ['user_hash'],

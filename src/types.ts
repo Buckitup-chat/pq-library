@@ -125,8 +125,10 @@ export interface OriginSettingRow {
 }
 
 // chat: lib/chat/data/schemas/file.ex. A file's manifest: one row per
-// committed upload. Only deleted_flag, chunk_sign_hashes and owner_timestamp
-// ever change (marking it deleted); the row stays as a tombstone.
+// committed upload. The service's delete changeset sets deleted_flag,
+// chunk_sign_hashes, owner_timestamp and sign_b64, and the row stays as a
+// tombstone. A peer-sync upsert with a newer owner_timestamp rewrites every
+// column but file_id and uploader_hash.
 export interface FileRow {
 	file_id: string;
 	uploader_hash: string;

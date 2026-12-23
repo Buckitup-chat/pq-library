@@ -30,10 +30,10 @@ The released field table is `src/schema.generated.ts`. `signRow` and
 one relation's fields from another. The conformance tests pin canonical
 payloads and hashes.
 
-An update mutation's `original` carries the table's primary key and every
-column the service's ingest check reads from `original`: the owner whose key
-proof it verifies and whose chain the write gate checks. For `files` that is
-`file_id` and `uploader_hash`.
+An update mutation's `original` carries the table's primary key plus the
+fields the service's per-shape check reads from `original`. For `files` that
+is `file_id` and `uploader_hash`: the check takes the uploader whose key proof
+it verifies from `original.uploader_hash`.
 
 `scripts/gen-pq-schema.mjs` is optional compatibility tooling for importing
 Ecto service schemas. Use `CHAT_REPO` and `npm run schema:check` when validating

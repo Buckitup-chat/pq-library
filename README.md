@@ -852,8 +852,8 @@ await server.ingest([mutation], identity.sign);
 ```
 
 Only the uploader deletes. The server keeps the `files` row as a tombstone and
-removes the chunks within about an hour; until then a chunk GET answers 200,
-then 404, never 410. See
+removes the chunks on its hourly collection while it runs; until then a chunk
+GET answers 200, then 404, never 410. See
 [Deleting a file](https://github.com/Buckitup-chat/pq-library/blob/main/docs/file-upload.md#deleting-a-file).
 
 ### Reads
@@ -889,7 +889,7 @@ to `subscribeShape` as `sessions`, and for `readShapeOnce` pass
 | No answer, timeout, abort, 5xx, not the API's answer | `TransportError` with `kind` `network`, `timeout`, `aborted`, `http` (with `retryAfter`; a cross-origin page cannot read the header, so it is `null` there), `malformed` |
 | A write of `storage`, `origins`, `dialogs.ensureDialogKey` sent without an answer | `{ kind: 'unknown' }`: the write may have been committed; read before writing again |
 | Row read | `verifyRow` → `ok` or `invalid` with `missing_signature`, `missing_sign_hash`, `sign_hash_mismatch`, `missing_fields`, `bad_signature` |
-| File upload | `FileIdTakenError` (403 `uploader mismatch`), `NoWriteRightsError` (403 `not_in_trust_chain`), `Error` naming the chunk and the HTTP status otherwise, or a stored chunk that does not verify or does not arrive after 409; `buildFileDeletion` throws `TypeError` for another uploader's file, a file deleted already or an `ownerTimestamp` that is not newer |
+| File upload | `FileIdTakenError` (403 `uploader mismatch`), `NoWriteRightsError` (403 `not_in_trust_chain`), `Error` naming the chunk and the HTTP status otherwise, or a stored chunk that does not verify or does not arrive after 409; `buildFileDeletion` throws `TypeError` for a row missing a signed column, another uploader's file, a row that does not verify under the uploader's key, a file deleted already or an `ownerTimestamp` that is not newer |
 | Keys | `IdentityKeysError` (`reason` names the key), `IdentityClosedError` |
 | Vault | `PrfUnsupportedError`, `PrfMissingError`, `PasskeyMismatchError`, `VaultLockedError`, `VaultMissingError` |
 

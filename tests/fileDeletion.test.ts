@@ -89,8 +89,9 @@ describe('buildFileDeletion', () => {
 		const row = await committedFile(server, ann);
 		expect(() => buildFileDeletion(ann, row, T0)).toThrow(/not newer/);
 
-		// Built against a stale copy that claims an older timestamp.
-		const { mutation } = buildFileDeletion(ann, { ...row, owner_timestamp: T0 - 1 }, T0);
+		// Built against a stale copy: an older version of the row, signed by Ann.
+		const stale = ann.signRow('files', { ...row, owner_timestamp: T0 - 1 });
+		const { mutation } = buildFileDeletion(ann, stale, T0);
 		const outcome = await server.transport.ingest([mutation], ann.sign);
 		expect(outcome).toMatchObject({ kind: 'rejected', status: 422 });
 		expect(storedFile(server, row.file_id).deleted_flag).toBe(false);
@@ -108,7 +109,7 @@ describe('buildFileDeletion', () => {
 		expect(await server.transport.ingest([mutation], bob.sign)).toMatchObject({ kind: 'rejected', status: 400 });
 
 		// Bob signs Ann's row and names himself in original: his proof holds, the row's signature is not Ann's.
-		const { mutation: forged } = buildFileDeletion({ userHash: ann.userHash, signRow: bob.signRow.bind(bob) }, row, T0 + 1);
+		const { mutation: forged } = buildFileDeletion({ userHash: ann.userHash, signPkey: ann.signPkey, signRow: bob.signRow.bind(bob) }, row, T0 + 1);
 		const outcome = await server.transport.ingest([{ ...forged, original: { ...(forged as Update).original, uploader_hash: bob.userHash } }], bob.sign);
 		expect(outcome).toMatchObject({ kind: 'rejected', status: 422 });
 		expect(storedFile(server, row.file_id).deleted_flag).toBe(false);
@@ -130,6 +131,20 @@ describe('buildFileDeletion', () => {
 		const { file } = buildFileDeletion(ann, row, T0 + 1);
 		expect(() => buildFileDeletion(ann, file, T0 + 2)).toThrow(/deleted already/);
 		const { chunk_count: _gone, ...partial } = row;
-		expect(() => buildFileDeletion(ann, partial, T0 + 1)).toThrow(/lacks a signed column/);
+		expect(() => buildFileDeletion(ann, partial, T0 + 1)).toThrow(/lacks signable field\(s\): chunk_count/);
+	});
+
+	it('refuses a row whose sign_b64 does not verify under the uploader\'s key, before the service would answer 422', async () => {
+		const server = createFakePqServer();
+		const ann = await identityOn(server, 'Ann');
+		const bob = await identityOn(server, 'Bob');
+		const row = await committedFile(server, ann);
+		// A copy altered after signing: the stored signature no longer covers it.
+		expect(() => buildFileDeletion(ann, { ...row, owner_timestamp: T0 - 1 }, T0)).toThrow(/does not verify under the uploader's key/);
+		// Ann's row signed by Bob's key.
+		expect(() => buildFileDeletion(ann, bob.signRow('files', row), T0 + 1)).toThrow(/does not verify under the uploader's key/);
+		// A row without sign_b64 is not checked here: the service verifies the signature it gets.
+		const { sign_b64: _unsigned, ...unsigned } = row;
+		expect(buildFileDeletion(ann, unsigned, T0 + 1).file.deleted_flag).toBe(true);
 	});
 });

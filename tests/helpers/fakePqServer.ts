@@ -32,6 +32,12 @@ const KEYS: Record<string, string[]> = {
 	files: ['file_id'],
 };
 
+// The columns an update may change, where the service casts a fixed set and the rest of the stored row stands.
+// chat File.delete_changeset casts only these.
+const UPDATE_FIELDS: Record<string, readonly string[]> = {
+	files: ['deleted_flag', 'chunk_sign_hashes', 'owner_timestamp', 'sign_b64'],
+};
+
 const VERSIONED = new Set(['user_storage', 'dialog_messages']);
 
 const SHAPE_NAMES: Record<string, string> = {
@@ -201,7 +207,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		switch (relation) {
 			// chat File.Validation.file_allowed: an update's prover is original.uploader_hash, as the client claims it;
 			// the signature check against the stored uploader keeps another identity from deleting.
-			case 'files': return type === 'insert' ? [pkeyOf(row.uploader_hash)] : [original.uploader_hash === undefined ? null : pkeyOf(original.uploader_hash)];
+			case 'files': return type === 'insert' ? [pkeyOf(row.uploader_hash)] : [pkeyOf(original.uploader_hash)];
 			case 'user_cards': return [String(row.sign_pkey)];
 			case 'user_storage': return [pkeyOf(row.user_hash)];
 			case 'vouch_tokens': return [pkeyOf(row.issuer_hash)];
@@ -297,10 +303,8 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const key = keyOf(relation, type === 'insert' ? incoming : original);
 		const existing = table.get(key);
 		if (type === 'update' && !existing) return refuseText('Invalid operation');
-		// chat File.delete_changeset casts only these; the rest of the stored row stands.
-		if (relation === 'files' && type === 'update') {
-			incoming = Object.fromEntries(['deleted_flag', 'chunk_sign_hashes', 'owner_timestamp', 'sign_b64'].filter((f) => f in incoming).map((f) => [f, incoming[f]]));
-		}
+		const updatable = type === 'update' ? UPDATE_FIELDS[relation] : undefined;
+		if (updatable) incoming = Object.fromEntries(updatable.filter((f) => f in incoming).map((f) => [f, incoming[f]]));
 		const row = type === 'insert' ? incoming : { ...existing, ...incoming };
 		const prover = proverFor(relation, type, row, existing, original).find((pkey) => proves(challenge, signature, pkey));
 		if (!prover) return refuseText('Invalid operation');

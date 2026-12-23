@@ -375,6 +375,45 @@
 				}
 			},
 			"expected_payload": "AAAAATIAAACwRXhvaEtDODJQVVJMVWxsZ1oyNTFmSU9La1ppZnBxMjB1OExKME5mZTVlenorZ1lORkJzaUtUQTNQa1ZNVTFwaGFHOTJmWVNMa3BtZ3A2NjF2TVBLMFE9PUZCc2lLVEEzUGtWTVUxcGhhRzkyZllTTGtwbWdwNjYxdk1QSzBkamY1dTMwQUFjT0ZSd2pLakU0UDBaTlZGdGlhWEIzZm9XTWs1cWhxSysydmNUTDBnPT0AAAAHNDE5NDMwNAAAAAVmYWxzZQAAACJmXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACjE3ODg0NjgwMDAAAAAHNDI5NDQwMQAAAIJ1X2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
+		},
+		{
+			"name": "files: deleted, chunk_sign_hashes empty",
+			"relation": "files",
+			"fields": {
+				"file_id": {
+					"t": "str",
+					"v": "f_0123456789abcdef0123456789abcdef"
+				},
+				"uploader_hash": {
+					"t": "str",
+					"v": "u_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				},
+				"total_size": {
+					"t": "int",
+					"v": 4294401
+				},
+				"chunk_size": {
+					"t": "int",
+					"v": 4194304
+				},
+				"chunk_count": {
+					"t": "int",
+					"v": 2
+				},
+				"chunk_sign_hashes": {
+					"t": "b64[]",
+					"v": []
+				},
+				"owner_timestamp": {
+					"t": "int",
+					"v": 1788468001
+				},
+				"deleted_flag": {
+					"t": "bool",
+					"v": true
+				}
+			},
+			"expected_payload": "AAAAATIAAAAAAAAABzQxOTQzMDQAAAAEdHJ1ZQAAACJmXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmAAAACjE3ODg0NjgwMDEAAAAHNDI5NDQwMQAAAIJ1X2FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh"
 		}
 	],
 	"hash_cases": [

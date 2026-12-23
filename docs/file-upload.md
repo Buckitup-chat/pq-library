@@ -146,8 +146,8 @@ pq-client up to 1.8.0 built `files` updates that way.
 
 | Argument | Meaning |
 | --- | --- |
-| `uploader` | The uploading identity (`userHash`, `signRow`); another identity's file throws `TypeError` |
-| `row` | The stored `files` row as the shape serves it (integers may be strings, booleans `t`/`f`), or `manifest.modified` of the manifest `uploadFileChunks` returned (an insert: `manifest.type === 'insert'` narrows the type). A row missing a signed column throws `TypeError` |
+| `uploader` | The uploading identity (`userHash`, `signPkey`, `signRow`); another identity's file throws `TypeError` |
+| `row` | The stored `files` row as the shape serves it (integers may be strings, booleans `t`/`f`), or `manifest.modified` of the manifest `uploadFileChunks` returned (an insert: `manifest.type === 'insert'` narrows the type). A row missing a signed column throws `TypeError` naming the columns; a row whose `sign_b64` does not verify under `uploader.signPkey` throws `TypeError` |
 | `ownerTimestamp` | Must be newer than the row's `owner_timestamp`, or it throws `TypeError` |
 
 A row that is deleted already throws `TypeError`. The SDK reads no clock and
@@ -166,9 +166,12 @@ There is no `deleteFile(ctx, fileId)`: this module reads no `files` rows. Keep
 the manifest `uploadFileChunks` returned, or read the row from the `files`
 shape (`file_id='…'`; on access mode `trust` with a read session for `file`).
 
-The service applies only `deleted_flag`, `chunk_sign_hashes` and
-`owner_timestamp` and verifies the signature over the whole row under the
-stored uploader's key, so only the uploader can delete.
+The service's delete changeset sets `deleted_flag`, `chunk_sign_hashes`,
+`owner_timestamp` and `sign_b64`; the other columns stay as stored. It
+verifies the signature over the whole row under the stored uploader's key, so
+only the uploader can delete. A row that carries `sign_b64` must verify under
+the uploader's key before `buildFileDeletion` signs anything: a stale or
+altered copy throws `TypeError` here rather than coming back as 422.
 
 | Service answer | Meaning |
 | --- | --- |
@@ -180,13 +183,16 @@ stored uploader's key, so only the uploader can delete.
 ### After deletion
 
 - The `files` row stays as a tombstone: uploader, sizes and timestamps, with
-  `chunk_sign_hashes` empty.
-- The server's garbage collection removes the chunks within about an hour: it
-  runs hourly and drops the chunks of every deleted file
-  ([`File.GC`](https://github.com/Buckitup-chat/chat/blob/a2727f38a591560cda740b56758219a1767ed703/lib/chat/data/file/gc.ex)).
-- Until then `GET /file_chunk/{file_id}/{index}` still answers 200 with the
-  chunk; afterwards 404. A GET never answers 410: 410 `file deleted` is the
-  answer to a chunk PUT for a deleted file.
+  `chunk_sign_hashes` empty. A peer-sync upsert with a newer
+  `owner_timestamp` rewrites every column but `file_id` and
+  `uploader_hash`.
+- The server removes the chunks on its hourly collection while it runs
+  ([`File.GC`](https://github.com/Buckitup-chat/chat/blob/a2727f38a591560cda740b56758219a1767ed703/lib/chat/data/file/gc.ex)):
+  the first run is one hour after the server starts, and each run schedules
+  the next. A server restarted more often than hourly may never collect.
+- Until the collection has run, `GET /file_chunk/{file_id}/{index}` answers
+  200 with the chunk; afterwards 404. A GET never answers 410: 410
+  `file deleted` is the answer to a chunk PUT for a deleted file.
 - Each server removes only its own copy; a peer does so after the deleted row
   has synced to it and its own collection has run. Copies in clients' caches
   are out of the server's reach.
