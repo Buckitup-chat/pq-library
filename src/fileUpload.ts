@@ -274,12 +274,12 @@ export const buildFileDeletion = (
 ): { file: SignedRow<FileRow>; mutation: RowMutation } => {
 	const fields = rowSignableFields('files', row);
 	if (fields.uploader_hash !== uploader.userHash) throw new TypeError(`files: ${String(fields.file_id)} belongs to another uploader`);
-	if (row.sign_b64 != null && verifyRow('files', row, uploader.signPkey).status !== 'ok') {
-		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key: a stale or altered copy of the row`);
-	}
 	if (fields.deleted_flag) throw new TypeError(`files: ${String(fields.file_id)} is deleted already`);
 	if (!Number.isSafeInteger(ownerTimestamp) || ownerTimestamp <= Number(fields.owner_timestamp)) {
 		throw new TypeError(`files: owner_timestamp ${ownerTimestamp} is not newer than the row's ${String(fields.owner_timestamp)}`);
+	}
+	if (row.sign_b64 != null && verifyRow('files', row, uploader.signPkey).status !== 'ok') {
+		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key: a stale or altered copy of the row`);
 	}
 	const file = uploader.signRow('files', {
 		...fields,

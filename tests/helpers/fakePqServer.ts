@@ -32,8 +32,8 @@ const KEYS: Record<string, string[]> = {
 	files: ['file_id'],
 };
 
-// The columns an update may change, where the service casts a fixed set and the rest of the stored row stands.
-// chat File.delete_changeset casts only these.
+// The columns an update may change; the rest of the stored row stands. Every chat schema casts a fixed set
+// (@update_fields); only files is modelled here so far: File.delete_changeset casts these.
 const UPDATE_FIELDS: Record<string, readonly string[]> = {
 	files: ['deleted_flag', 'chunk_sign_hashes', 'owner_timestamp', 'sign_b64'],
 };
@@ -274,9 +274,10 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				return signedBy(relation, row, row.author_hash) ? null : badSignature();
 			}
 			// chat File.Validation.file_validate: the signature over the whole row under the stored uploader's key.
-			// The insert's check that every chunk is stored (file_pre_apply_insert) is not modelled.
+			// On update row.uploader_hash is the stored one: it is not in UPDATE_FIELDS.files. The insert's check that
+			// every chunk is stored (file_pre_apply_insert) is not modelled.
 			case 'files':
-				return signedBy(relation, row, type === 'insert' ? row.uploader_hash : existing?.uploader_hash) ? null : badSignature();
+				return signedBy(relation, row, row.uploader_hash) ? null : badSignature();
 			case 'contact_review_list': {
 				const review = tables.get('contact_review')!.get(String(row.review_hash));
 				if (!review) return validation({ review_hash: ['contact review does not exist'] });

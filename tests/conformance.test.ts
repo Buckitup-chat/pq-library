@@ -358,17 +358,13 @@ describe('PQ conformance vectors', () => {
 	it('buildFileDeletion signs the pinned payload of a deleted files row', () => {
 		const caseNamed = (name: string) => vectors.payload_cases.find((c) => c.name === name)!;
 		const live = rowOf(caseNamed('files: chunk_sign_hashes array concatenates as base64').fields as Record<string, FieldSpec>);
-		let signed: Record<string, unknown> | undefined;
 		const uploader = {
 			userHash: live.uploader_hash as string,
 			signPkey: new Uint8Array(),
-			signRow: <T extends Record<string, unknown>>(_relation: string, row: T) => {
-				signed = row;
-				return { ...row, sign_b64: 'AA==' };
-			},
+			signRow: (_relation: string, row: Record<string, unknown>) => ({ ...row, sign_b64: 'AA==' }),
 		};
-		buildFileDeletion(uploader as never, live, Number(live.owner_timestamp) + 1);
-		expect(toBase64(canonicalPayload(signableFields('files', signed!) as never)))
+		const { file } = buildFileDeletion(uploader as never, live, Number(live.owner_timestamp) + 1);
+		expect(toBase64(canonicalPayload(signableFields('files', file) as never)))
 			.toBe(caseNamed('files: deleted, chunk_sign_hashes empty').expected_payload);
 	});
 
