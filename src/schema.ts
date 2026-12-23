@@ -45,6 +45,10 @@ const coerce = (value: unknown, type: FieldType): unknown => {
 			return wireBool(value);
 		case 'int':
 			return typeof value === 'number' ? value : Number(value);
+		// chat's shape plug turns a bytea[] into a list of base64 only when it
+		// has elements: an empty one stays Postgres's text "{}".
+		case 'binary[]':
+			return value === '{}' ? [] : value;
 		default:
 			return value;
 	}

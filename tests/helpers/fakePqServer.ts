@@ -1,7 +1,8 @@
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { randomBytes } from '@noble/hashes/utils';
 import { createTransport, type Mutation } from '@buckitup/pq-client/transport';
-import { SIGNABLE, toBase64Url, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
+import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckitup/pq-client/identity';
+import { rowMutation, SIGNABLE, toBase64Url, toBytes, verifyRow, wireBool } from '@buckitup/pq-client/rows';
 import { userHashOf, verifyUserCard } from '@buckitup/pq-client/verifyCard';
 import type { UserCardRow } from '@buckitup/pq-client/types';
 
@@ -28,6 +29,13 @@ const KEYS: Record<string, string[]> = {
 	contact_review_list: ['user_hash', 'review_hash'],
 	dialog_keys: ['dialog_hash', 'sender_hash'],
 	dialog_messages: ['message_id'],
+	files: ['file_id'],
+};
+
+// The columns an update may change; the rest of the stored row stands. Every chat schema casts a fixed set
+// (@update_fields); only files is modelled here so far: File.delete_changeset casts these.
+const UPDATE_FIELDS: Record<string, readonly string[]> = {
+	files: ['deleted_flag', 'chunk_sign_hashes', 'owner_timestamp', 'sign_b64'],
 };
 
 const VERSIONED = new Set(['user_storage', 'dialog_messages']);
@@ -42,6 +50,7 @@ const SHAPE_NAMES: Record<string, string> = {
 	contact_review_list: 'contact_review_list',
 	dialog_keys: 'dialog_keys',
 	dialog_messages: 'dialog_messages',
+	files: 'file',
 };
 
 const UNGATED_SHAPES = new Set(['user_card', 'vouch_token']);
@@ -194,8 +203,11 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 	const proves = (challenge: string, signature: string, pkey: string | null) =>
 		!!pkey && ml_dsa87.verify(fromB64(signature), new TextEncoder().encode(challenge), toBytes(pkey));
 
-	const proverFor = (relation: string, type: string, row: Row, existing: Row | undefined): Array<string | null> => {
+	const proverFor = (relation: string, type: string, row: Row, existing: Row | undefined, original: Row): Array<string | null> => {
 		switch (relation) {
+			// chat File.Validation.file_allowed: an update's prover is original.uploader_hash, as the client claims it;
+			// the signature check against the stored uploader keeps another identity from deleting.
+			case 'files': return type === 'insert' ? [pkeyOf(row.uploader_hash)] : [pkeyOf(original.uploader_hash)];
 			case 'user_cards': return [String(row.sign_pkey)];
 			case 'user_storage': return [pkeyOf(row.user_hash)];
 			case 'vouch_tokens': return [pkeyOf(row.issuer_hash)];
@@ -261,6 +273,11 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				if (type === 'update' && existing && row.parent_sign_hash !== existing.sign_hash) return validation({ parent_sign_hash: ['does not match current version'] });
 				return signedBy(relation, row, row.author_hash) ? null : badSignature();
 			}
+			// chat File.Validation.file_validate: the signature over the whole row under the stored uploader's key.
+			// On update row.uploader_hash is the stored one: it is not in UPDATE_FIELDS.files. The insert's check that
+			// every chunk is stored (file_pre_apply_insert) is not modelled.
+			case 'files':
+				return signedBy(relation, row, row.uploader_hash) ? null : badSignature();
 			case 'contact_review_list': {
 				const review = tables.get('contact_review')!.get(String(row.review_hash));
 				if (!review) return validation({ review_hash: ['contact review does not exist'] });
@@ -278,12 +295,19 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const table = tables.get(relation);
 		if (!table) return refuseText(`unknown relation ${relation}`);
 		const type = String(m.type);
-		const incoming = { ...((type === 'insert' ? m.modified : m.changes) as Row) };
-		const key = keyOf(relation, type === 'insert' ? incoming : { ...incoming, ...(m.original as Row) });
+		let incoming = { ...((type === 'insert' ? m.modified : m.changes) as Row) };
+		const original = (type === 'insert' ? {} : m.original ?? {}) as Row;
+		// Phoenix.Sync.Writer finds an update's row by the primary key in `original` alone.
+		if (type === 'update' && KEYS[relation].some((k) => original[k] === undefined)) {
+			return refuseText('Operation data is missing required primary keys');
+		}
+		const key = keyOf(relation, type === 'insert' ? incoming : original);
 		const existing = table.get(key);
 		if (type === 'update' && !existing) return refuseText('Invalid operation');
+		const updatable = type === 'update' ? UPDATE_FIELDS[relation] : undefined;
+		if (updatable) incoming = Object.fromEntries(updatable.filter((f) => f in incoming).map((f) => [f, incoming[f]]));
 		const row = type === 'insert' ? incoming : { ...existing, ...incoming };
-		const prover = proverFor(relation, type, row, existing).find((pkey) => proves(challenge, signature, pkey));
+		const prover = proverFor(relation, type, row, existing, original).find((pkey) => proves(challenge, signature, pkey));
 		if (!prover) return refuseText('Invalid operation');
 		if (denied.has(userHashOf(toBytes(prover)))) return refuse(403, { error: 'not_in_trust_chain', max_depth: 7 });
 		if (relation === 'contact_review' && type === 'insert') {
@@ -473,3 +497,11 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		rows:(table) => [...(tables.get(table)?.values() ?? [])],
 	};
 }
+
+/** A fresh identity whose card the server has stored. */
+export const identityOn = async (server: FakePqServer, name: string): Promise<IdentityHandle> => {
+	const me = openIdentity(generateIdentityKeys());
+	const outcome = await server.transport.ingest([rowMutation('user_cards', me.userCard({ name, ownerTimestamp: 1 }))], me.sign);
+	if (outcome.kind !== 'written') throw new Error(`${name}'s card was not written: ${JSON.stringify(outcome)}`);
+	return me;
+};

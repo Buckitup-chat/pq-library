@@ -26,6 +26,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { canonicalPayload, deriveSignHash, toBase64 } from '@buckitup/pq-client/signature';
 import { signableFields, SIGNABLE } from '@buckitup/pq-client/schema';
 import { hkdfDerive } from '@buckitup/pq-client/hkdf';
+import { buildFileDeletion } from '@buckitup/pq-client/fileUpload';
 import { dialogHash as computeDialogHash, receiptHash as computeReceiptHash, reactionHash as computeReactionHash } from '@buckitup/pq-client/dialogs';
 
 const VECTORS_PATH = path.join(__dirname, 'vectors', 'pq-conformance.json');
@@ -206,6 +207,23 @@ const payloadCases: Omit<PayloadCase, 'expected_payload'>[] = [
 			deleted_flag: { t: 'bool', v: false },
 		},
 	},
+	{
+		// The row buildFileDeletion signs, as chat's own deletion test builds it
+		// (electric_controller_file_test.exs, build_signed_delete): that fixture
+		// has no fixed bytes, so these are pinned here.
+		name: 'files: deleted, chunk_sign_hashes empty',
+		relation: 'files',
+		fields: {
+			file_id: { t: 'str', v: 'f_' + '0123456789abcdef'.repeat(2) },
+			uploader_hash: { t: 'str', v: 'u_' + hex128('a') },
+			total_size: { t: 'int', v: 4294401 },
+			chunk_size: { t: 'int', v: 4194304 },
+			chunk_count: { t: 'int', v: 2 },
+			chunk_sign_hashes: { t: 'b64[]', v: [] },
+			owner_timestamp: { t: 'int', v: 1788468001 },
+			deleted_flag: { t: 'bool', v: true },
+		},
+	},
 ];
 
 interface HashCase {
@@ -335,6 +353,19 @@ describe('PQ conformance vectors', () => {
 			expect(filtered, c.relation).not.toBe(null);
 			expect(Object.keys(filtered!).sort()).toEqual(Object.keys(row).sort());
 		}
+	});
+
+	it('buildFileDeletion signs the pinned payload of a deleted files row', () => {
+		const caseNamed = (name: string) => vectors.payload_cases.find((c) => c.name === name)!;
+		const live = rowOf(caseNamed('files: chunk_sign_hashes array concatenates as base64').fields as Record<string, FieldSpec>);
+		const uploader = {
+			userHash: live.uploader_hash as string,
+			signPkey: new Uint8Array(),
+			signRow: (_relation: string, row: Record<string, unknown>) => ({ ...row, sign_b64: 'AA==' }),
+		};
+		const { file } = buildFileDeletion(uploader as never, live, Number(live.owner_timestamp) + 1);
+		expect(toBase64(canonicalPayload(signableFields('files', file) as never)))
+			.toBe(caseNamed('files: deleted, chunk_sign_hashes empty').expected_payload);
 	});
 
 	for (const h of vectors.hash_cases) {

@@ -53,7 +53,7 @@ and touches no browser storage.
 | `personas` | identities an account derives from its own keys and an index: v2 with a seed of their own, v1 for existing personas |
 | `messaging` | two-party messaging on top of `dialogs`: identities kept in a passkey vault, verified cards, a live chat, a venue's inbox of guests, the owner's venues; sessions are observable stores for any UI |
 | `reviews` | contacts-only reviews: the author's review and list rows (with a write token's nonce in an invite_only venue), edit and delete, the review list key in User Storage, its delivery and rotation, reading a contact's reviews verified and grouped by place; photos as file references |
-| `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest |
+| `fileUpload` | a file's chunks uploaded to a device: signed chunk PUTs, the device's refusals as typed errors, bounded `429` waits, stored chunks bound after verification, the signed `files` manifest, the uploader's deletion of a file |
 
 Lower-level modules the eight build on (`signature`, `schema`, `verifyCard`,
 `vaultLock`, `content`, `hkdf`, …) are entry points too.
@@ -842,6 +842,20 @@ the device's `file_chunks` rows for `readChunkRows`, and commits the returned
 manifest through its own write path; see
 [File upload](https://github.com/Buckitup-chat/pq-library/blob/main/docs/file-upload.md).
 
+```ts
+import { buildFileDeletion } from '@buckitup/pq-client/fileUpload';
+
+// row: the stored files row, or manifest.modified
+const ownerTimestamp = Math.max(Math.floor(Date.now() / 1000), Number(row.owner_timestamp) + 1);
+const { mutation } = buildFileDeletion(identity, row, ownerTimestamp);
+await server.ingest([mutation], identity.sign);
+```
+
+Only the uploader deletes. The server keeps the `files` row as a tombstone and
+removes the chunks on its hourly collection while it runs; until then a chunk
+GET answers 200, then 404, never 410. See
+[Deleting a file](https://github.com/Buckitup-chat/pq-library/blob/main/docs/file-upload.md#deleting-a-file).
+
 ### Reads
 
 ```ts
@@ -875,7 +889,7 @@ to `subscribeShape` as `sessions`, and for `readShapeOnce` pass
 | No answer, timeout, abort, 5xx, not the API's answer | `TransportError` with `kind` `network`, `timeout`, `aborted`, `http` (with `retryAfter`; a cross-origin page cannot read the header, so it is `null` there), `malformed` |
 | A write of `storage`, `origins`, `dialogs.ensureDialogKey` sent without an answer | `{ kind: 'unknown' }`: the write may have been committed; read before writing again |
 | Row read | `verifyRow` → `ok` or `invalid` with `missing_signature`, `missing_sign_hash`, `sign_hash_mismatch`, `missing_fields`, `bad_signature` |
-| File upload | `FileIdTakenError` (403 `uploader mismatch`), `NoWriteRightsError` (403 `not_in_trust_chain`), `Error` naming the chunk and the HTTP status otherwise, or a stored chunk that does not verify or does not arrive after 409 |
+| File upload | `FileIdTakenError` (403 `uploader mismatch`), `NoWriteRightsError` (403 `not_in_trust_chain`), `Error` naming the chunk and the HTTP status otherwise, or a stored chunk that does not verify or does not arrive after 409; `buildFileDeletion` throws `TypeError` for a row missing a signed column, another uploader's file, a row that does not verify under the uploader's key, a file deleted already or an `ownerTimestamp` that is not newer |
 | Keys | `IdentityKeysError` (`reason` names the key), `IdentityClosedError` |
 | Vault | `PrfUnsupportedError`, `PrfMissingError`, `PasskeyMismatchError`, `VaultLockedError`, `VaultMissingError` |
 

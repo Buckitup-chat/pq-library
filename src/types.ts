@@ -124,6 +124,25 @@ export interface OriginSettingRow {
 	[key: string]: unknown;
 }
 
+// chat: lib/chat/data/schemas/file.ex. A file's manifest: one row per
+// committed upload. The service's delete changeset sets deleted_flag,
+// chunk_sign_hashes, owner_timestamp and sign_b64, and the row stays as a
+// tombstone. A peer-sync upsert with a newer owner_timestamp rewrites every
+// column but file_id and uploader_hash.
+export interface FileRow {
+	file_id: string;
+	uploader_hash: string;
+	total_size: number;
+	chunk_size: number;
+	chunk_count: number;
+	/** Base64 SHA3-512 of each chunk's raw signature bytes, by index. */
+	chunk_sign_hashes: string[];
+	owner_timestamp: number;
+	deleted_flag: boolean;
+	sign_b64: string | null;
+	[key: string]: unknown;
+}
+
 // chat: lib/chat/data/schemas/contact_review.ex. A review only the author's
 // contacts read: content_b64 is the content JSON sealed under the review's own
 // key. review_hash is `crv_` + 128 hex; author_hash and origin_hash never change.

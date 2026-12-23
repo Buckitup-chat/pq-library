@@ -4,6 +4,31 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [Unreleased]
+
+### Added
+
+- `fileUpload`: `buildFileDeletion(uploader, row, ownerTimestamp)` marks the
+  uploader's file deleted: the `files` row re-signed with
+  `deleted_flag = true`, empty `chunk_sign_hashes` and `ownerTimestamp`,
+  which must be newer than the row's, returned as `{ file, mutation }`.
+  `row` is the stored row as the shape serves it or `manifest.modified` of
+  the manifest `uploadFileChunks` returned; a row that carries `sign_b64`
+  must verify under the uploader's key. The server removes the chunks on its
+  hourly collection while it runs; until then a chunk GET answers 200, then
+  404, never 410. See
+  [Deleting a file](docs/file-upload.md#deleting-a-file).
+- `types` and `rows`: `FileRow`.
+
+### Fixed
+
+- `rows`: a `files` update's `original` carries `uploader_hash` next to
+  `file_id`. The service reads the uploader from `original`, so every `files`
+  update `rowMutation` built was refused with 400 `Invalid operation`.
+- `schema`: an empty `bytea[]` as the shape serves it (`"{}"`, which chat's
+  shape plug leaves as Postgres text) reads as an empty list, so a deleted
+  `files` row verifies.
+
 ## [1.8.0] - 2026-12-23
 
 ### Added

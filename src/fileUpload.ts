@@ -14,8 +14,10 @@
 import { sha3_512 } from '@noble/hashes/sha3';
 import { abortableDelay } from './abortSignals.js';
 import { CHUNK_SIZE, chunkCountOf, chunkDataHash, encryptChunk } from './fileCrypto.js';
-import { rowMutation, signRow, verifyRow, type RowMutation } from './rows.js';
+import type { IdentityHandle } from './identity.js';
+import { rowMutation, rowSignableFields, signRow, verifyRow, type RowMutation, type SignedRow } from './rows.js';
 import { fromBase64, toBase64, toBytes } from './signature.js';
+import type { FileRow } from './types.js';
 
 /** Another uploader holds this file_id on the device (pq_files §4): only a fresh pair can upload. */
 export class FileIdTakenError extends Error {
@@ -248,4 +250,44 @@ export const uploadFileChunks = async (opts: {
 		chunkCount: total,
 		manifest: rowMutation('files', signRow('files', manifestFields, signSkey)),
 	};
+};
+
+/**
+ * Marks the uploader's file deleted: the stored `files` row re-signed with
+ * deleted_flag = true, chunk_sign_hashes emptied and `ownerTimestamp`, as a
+ * `files` update whose `original` carries file_id and uploader_hash. `row` is
+ * the stored row as the shape serves it (integers may be strings, booleans
+ * 't'/'f'), or `manifest.modified` of the manifest `uploadFileChunks`
+ * returned. A row missing a signed column throws a TypeError naming it.
+ * `ownerTimestamp` must be newer than the row's. A row that carries sign_b64
+ * must verify under the uploader's key, so an altered copy fails here rather
+ * than with the service's 422; an older version the uploader did sign passes
+ * and the service answers 422. The service's delete changeset sets
+ * deleted_flag, chunk_sign_hashes, owner_timestamp and sign_b64, verifies the
+ * signature over the whole row under the stored uploader's key, and wants the
+ * uploader's key proof: send the mutation with
+ * `transport.ingest([mutation], uploader.sign)`.
+ */
+export const buildFileDeletion = (
+	uploader: Pick<IdentityHandle, 'userHash' | 'signPkey' | 'signRow'>,
+	row: Record<string, unknown>,
+	ownerTimestamp: number,
+): { file: SignedRow<FileRow>; mutation: RowMutation } => {
+	const fields = rowSignableFields('files', row);
+	if (fields.uploader_hash !== uploader.userHash) throw new TypeError(`files: ${String(fields.file_id)} belongs to another uploader`);
+	if (fields.deleted_flag) throw new TypeError(`files: ${String(fields.file_id)} is deleted already`);
+	if (!Number.isSafeInteger(ownerTimestamp) || !Number.isSafeInteger(fields.owner_timestamp) || ownerTimestamp <= (fields.owner_timestamp as number)) {
+		throw new TypeError(`files: owner_timestamp ${ownerTimestamp} is not newer than the row's ${String(fields.owner_timestamp)}`);
+	}
+	if (row.sign_b64 != null && verifyRow('files', row, uploader.signPkey).status !== 'ok') {
+		throw new TypeError(`files: ${String(fields.file_id)} does not verify under the uploader's key`);
+	}
+	const file = uploader.signRow('files', {
+		...fields,
+		// As the service's own deletion test does: the chunks go with the file.
+		chunk_sign_hashes: [] as string[],
+		owner_timestamp: ownerTimestamp,
+		deleted_flag: true,
+	}) as unknown as SignedRow<FileRow>;
+	return { file, mutation: rowMutation('files', file, 'update') };
 };

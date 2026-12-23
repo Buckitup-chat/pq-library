@@ -1,18 +1,11 @@
 import { bytesToHex } from '@noble/hashes/utils';
 import { describe, it, expect, vi } from 'vitest';
-import { generateIdentityKeys, openIdentity, type IdentityHandle } from '@buckitup/pq-client/identity';
+import type { IdentityHandle } from '@buckitup/pq-client/identity';
 import { adminScope, issueVouch, readVouch, retractVouch, storageScope } from '@buckitup/pq-client/vouch';
-import { rowMutation, canonicalPayload } from '@buckitup/pq-client/rows';
-import { createFakePqServer, type FakePqServer } from './helpers/fakePqServer';
+import { canonicalPayload } from '@buckitup/pq-client/rows';
+import { createFakePqServer, identityOn, type FakePqServer } from './helpers/fakePqServer';
 
 const DEVICE = 'Server_test_example';
-
-const identityOn = async (server: FakePqServer, name: string): Promise<IdentityHandle> => {
-	const me = openIdentity(generateIdentityKeys());
-	const outcome = await server.transport.ingest([rowMutation('user_cards', me.userCard({ name, ownerTimestamp: 1 }))], me.sign);
-	expect(outcome.kind).toBe('written');
-	return me;
-};
 
 const stored = (server: FakePqServer) => [...server.tables.get('vouch_tokens')!.values()];
 
