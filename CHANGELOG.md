@@ -37,10 +37,12 @@ dist-tag.
   when it cannot, `onDeviceListError`, and a later `load()` lists it);
   `save(keys)` (keys only) never lists. `load()` opens the vault the list
   shows for the account now (after a passkey change in the app, the new
-  one, which `vault_id` then remembers), else the remembered vault if it
-  is still there; it lists a whole account the list does not have unless
-  its vault has an owner record (one this library listed and the list no
-  longer has). When the account cannot be opened here, `load()` fails with
+  one, which `vault_id` then remembers; never a vault it cannot open
+  here), else the remembered vault if it is still there; it lists a whole
+  account the list does not have unless its vault has an owner record (one
+  this library listed and the list no longer has). `clear()`, `save()` and
+  `create()` first list such an account they would let go of (one prompt,
+  best effort). When the account cannot be opened here, `load()` fails with
   `DeviceAccountUnavailableError` (with a `reason`, described by
   `describeIdentityError`), `has()` stays true and nothing is opened, made,
   listed or dropped in its place. Only `save()`'s keys-only vault is ever
@@ -48,9 +50,10 @@ dist-tag.
   `clear()` forgets the pointer and `save()` / `create()` make their vault
   beside a kept one. `clear({ deleteAccount: true })`, under the list's
   lock (bounded wait), drops a listed account's vault and entry only when
-  the vault's owner record names the account, and fails unless the entry
-  is gone; an account the list does not have loses the source's own vault
-  of it. For the user's explicit decision only. `IdentitySource.create`
+  the vault's owner record names the account (or there is none and the
+  vault is the source's own), and fails unless the entry is gone; an
+  account the list does not have loses the source's own vault of it; a
+  vault gone already leaves only the entry to remove. For the user's explicit decision only. `IdentitySource.create`
   takes an optional `{ name }`, which `startIdentity` passes, and
   `IdentitySource.clear` an optional `{ deleteAccount }`.
 - BuckitUp's app (chat-frontend) still writes the list from its own copy;

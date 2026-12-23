@@ -363,6 +363,13 @@ before writing it, rather than writing its own copy; keep the list through
 its own account to the list and opens no account it did not make; opening
 the device's account from another frontend comes after that change.
 
+Known limits until then: the app can still drop entries from its stale copy
+(`prfVaultSource` then opens its remembered vault and does not list it
+again). And where a failed restore's mark shows the entry it replaced,
+`prfVaultSource.load()` opens the replaced entry's vault, while
+`clear({ deleteAccount: true })` deletes the vault of the entry as stored
+(the restore's), not the replaced one.
+
 ### A dialog
 
 ```ts
@@ -757,9 +764,11 @@ const thread = client.openChat(venue!, guestHash);
   such an account up). The source reads the list as BuckitUp's app shows it
   and never repairs it. `load()` opens the vault the list shows for the
   account now, so it follows a passkey change made in BuckitUp's app, and
-  remembers that vault as `vault_id`. When the list does not show the
-  account (removed, or hidden as a failed restore), `load()` opens the
-  remembered vault if it is still there (its keys must be the account's).
+  remembers that vault as `vault_id`; it never points to a vault it cannot
+  open here and keeps the one that opened instead. When the list does not
+  show the account (removed, or hidden as a failed restore), or its vault
+  cannot be opened here, `load()` opens the remembered vault if it is still
+  there (its keys must be the account's).
   It then lists a whole account the list does not have, unless its vault
   has an owner record: this library listed it before and BuckitUp's app
   removed it, so it is not listed again. A bare vault id (1.7.0) is opened
@@ -769,7 +778,10 @@ const thread = client.openChat(venue!, guestHash);
   `no_vault`, `other_site` or `other_account` (the listed vault locked the
   older way, gone, another site's, or holding another account). Then
   `has()` stays true and nothing is opened, made, listed or dropped in its
-  place; `clear()` lets the source start over. Only `save()`'s keys-only
+  place; `clear()` lets the source start over. Before `clear()`, `save()`
+  or `create()` let go of a whole account the list does not have and never
+  had (no owner record), they list it: one prompt to open its vault, best
+  effort (failures go to `onDeviceListError`). Only `save()`'s keys-only
   vault is ever dropped, and only while the list has no entry for it: by
   `clear()`, and when `save()` or `create()` replace it. Every other vault
   stays: `clear()` forgets only the pointer, and `save` and `create` make
@@ -777,11 +789,13 @@ const thread = client.openChat(venue!, guestHash);
   source's account from this device, BuckitUp's app included, so call it
   only on the user's explicit decision. Under the list's lock (at most
   10 s, then `DeviceAccountsBusyError`), a listed account loses its vault
-  and entry only when the vault's owner record names the account (else
-  `other_account`), and the call fails unless the entry is gone after; an
-  account the list does not have loses the source's own vault of it, unless
-  that vault's owner record names another account (`not_listed` when the
-  vault is gone). `has()` reads `storageKey` only; the other calls need
+  and entry only when the vault's owner record names the account, or there
+  is none and the vault is the source's own (else `other_account`), and
+  the call fails unless the entry is gone after; an account the list does
+  not have loses the source's own vault of it, unless that vault's owner
+  record names another account. A vault that is gone already leaves only
+  the entry to remove. It works on the stored entry (see the limits under
+  [Accounts on this device](#accounts-on-this-device)). `has()` reads `storageKey` only; the other calls need
   libsodium like every vault call.
   `renameCard` changes the card only; `renameDeviceAccount` changes the name
   on the list. `memorySource` lives in memory. `devLocalSource`
