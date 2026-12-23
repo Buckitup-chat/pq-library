@@ -20,10 +20,9 @@ dist-tag.
   left out and removes them on `[]`; a place left out is removed, as before.
   An editor on 1.8.0 drops the photos on any edit: upgrade every device that
   edits. See [Reviews](docs/reviews.md#photos).
-- `content`: `isImageFileRef` (an image part with a valid file id, key, size
+- `content`: `isFileId` (a file id as the server admits it), `isImageFileRef` (an image part with a valid file id, key, size
   and layout) and `imagePartFromWire` (one `{"image": [...]}` element held to
   that, nothing coerced). Message decoding is unchanged.
-- `fileCrypto`: `isFileId`.
 
 ## [1.8.0] - 2026-12-20
 

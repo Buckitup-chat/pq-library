@@ -385,8 +385,8 @@ describe('contacts-only reviews over the server', () => {
 		expect((await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again', photos: [photo(2)] })).kind).toBe('written');
 
 		// A revision whose content opens under the review key but is not a review.
-		const { sign_b64: _sign, sign_hash: _hash, ...fields } = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
-		const broken = author.signRow('review', { ...fields, content_b64: await sealReviewContent(reviewKey, '[9, "", "not a rating"]') });
+		const edit = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
+		const broken = author.signRow('review', { ...edit, content_b64: await sealReviewContent(reviewKey, '[9, "", "not a rating"]') });
 		expect((await server.transport.ingest([rowMutation('review', broken, 'update')], author.sign)).kind).toBe('written');
 		expect((await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Mended' })).kind).toBe('written');
 		expect((await contactReads(ctx, author.userHash, loaded.keys.key)).reviews).toMatchObject([{ rating: 4, text: 'Mended', photos: [] }]);

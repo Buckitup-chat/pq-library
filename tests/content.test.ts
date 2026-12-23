@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import { encodeContent, decodeContent, contentToText, previewText, ContentDecodeError, fileRefsOf, isFileId } from '@buckitup/pq-client/content';
-import { isFileId as fileCryptoIsFileId } from '@buckitup/pq-client/fileCrypto';
 import fs from 'node:fs';
 
 // Wire-format contract with every other client (07_content_polymorphism.md).
@@ -479,9 +478,8 @@ describe('fileRefsOf: the files a part references', () => {
 });
 
 describe('content as a leaf module', () => {
-	it('imports nothing, so a codec user does not load the file crypto; fileCrypto still exports isFileId', () => {
+	it('imports nothing, so a codec user does not load the file crypto', () => {
 		expect(fs.readFileSync(new URL('../src/content.ts', import.meta.url), 'utf8')).not.toMatch(/^import /m);
-		expect(fileCryptoIsFileId).toBe(isFileId);
 		expect([isFileId('f_' + 'a'.repeat(32)), isFileId('f_' + 'A'.repeat(32)), isFileId('f_ab')]).toEqual([true, false, false]);
 	});
 });
