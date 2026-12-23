@@ -19,6 +19,8 @@
 // sign_hash) pin the exact revision for the jump-to-original affordance; the
 // snapshot stays frozen at citation time regardless of later edits.
 
+import { isFileId } from './fileCrypto.js';
+
 /** Positions past the ones this build knows, from a newer build (07: fields
  * are append-only): kept, so re-encoding — a quote's snapshot above all —
  * loses nothing. Absent when the envelope had no such tail. */
@@ -693,8 +695,43 @@ export const fileRefsOf = (part: ContentPart): FileRef[] => {
 	return [];
 };
 
-/** The wire element of a profile photo, as photoFromWire reads it. */
+/** The wire element of a photo part (`{"image": …}` or `{"inline_image": …}`), as photoFromWire and imagePartFromWire read it. */
 export const photoToWire = (photo: AvatarPhoto): unknown => encodePart(photo);
+
+const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+
+/**
+ * An out-of-band image whose fields hold what a download needs and what a
+ * layout draws: a file id, a 32-byte key, an integer size, positive aspects,
+ * string name, MIME type and ThumbHash. Stricter than the message decoder,
+ * which coerces; for content that refuses a malformed photo outright.
+ */
+export const isImageFileRef = (part: unknown): part is ImagePart => {
+	if (part === null || typeof part !== 'object') return false;
+	const p = part as Partial<ImagePart>;
+	return p.kind === 'image'
+		&& isFileId(p.fileId)
+		&& isKey32B64(p.encSecretB64, { padding: 'optional' })
+		&& Number.isSafeInteger(p.size) && (p.size as number) >= 0
+		&& typeof p.name === 'string' && typeof p.mimeType === 'string' && typeof p.thumbHashB64 === 'string'
+		&& Number.isFinite(p.createdAt)
+		&& isPositive(p.widthAspect) && isPositive(p.heightAspect);
+};
+
+/**
+ * One `{"image": […]}` element as isImageFileRef admits it, checked as it is
+ * on the wire, before any coercion: null for anything else. A message's image
+ * goes through decodeContent, which keeps a malformed one readable.
+ */
+export const imagePartFromWire = (wire: unknown): ImagePart | null => {
+	if (wire === null || typeof wire !== 'object' || Array.isArray(wire)) return null;
+	const keys = Object.keys(wire);
+	const im = (wire as { image?: unknown }).image;
+	if (keys.length !== 1 || keys[0] !== 'image' || !Array.isArray(im)) return null;
+	const [widthAspect, heightAspect, thumbHashB64, name, size, mimeType, createdAt, fileId, encSecretB64] = im;
+	const part = { kind: 'image', widthAspect, heightAspect, thumbHashB64, name, size, mimeType, createdAt, fileId, encSecretB64, ...tailOf(im, 9) };
+	return isImageFileRef(part) ? part : null;
+};
 
 /**
  * 07 §"avatar": a photo that is not an image element, or an id that is not

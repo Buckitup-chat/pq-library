@@ -15,7 +15,7 @@
 import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 import { openAesGcm, sealAesGcm } from './aesGcm.js';
 import { readVerifiedCard, type CardCache, type CardRead } from './cardCache.js';
-import { isKey32B64, photoFromWire, photoToWire, type ContentPart, type ImagePart, type ReviewListKeyPart } from './content.js';
+import { imagePartFromWire, isImageFileRef, isKey32B64, photoToWire, type ContentPart, type ImagePart, type ReviewListKeyPart } from './content.js';
 import { createDialogReader } from './dialogReader.js';
 import { nowSeconds, sendMessage, type SendResult } from './dialogSend.js';
 import { dialogHash } from './dialogs.js';
@@ -66,7 +66,7 @@ export interface ReviewContentInput {
 	/** '' for a rating-only review. */
 	text: string;
 	place?: ReviewPlace | null;
-	/** In order; absent or empty for none. An edit writes the photos it is given: pass the current ones to keep them. */
+	/** In order; absent or empty for none. editReview keeps the current photos when left out and removes them on []; the builders write what they are given. */
 	photos?: readonly ReviewPhoto[];
 }
 
@@ -86,22 +86,6 @@ const isRating = (rating: unknown): rating is number =>
 const isPlaceTuple = (wire: unknown): wire is [string, string, string, string, ...unknown[]] =>
 	Array.isArray(wire) && wire.length >= 4 && wire.slice(0, 4).every((v) => typeof v === 'string');
 
-const FILE_ID = /^f_[0-9a-f]{32}$/;
-const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
-
-/** A photo a review may carry: an image part whose file id, key, size and layout are well formed. */
-const isReviewPhoto = (photo: unknown): photo is ReviewPhoto => {
-	if (photo === null || typeof photo !== 'object') return false;
-	const p = photo as Partial<ImagePart>;
-	return p.kind === 'image'
-		&& typeof p.fileId === 'string' && FILE_ID.test(p.fileId)
-		&& isKey32B64(p.encSecretB64, { padding: 'optional' })
-		&& Number.isSafeInteger(p.size) && (p.size as number) >= 0
-		&& typeof p.name === 'string' && typeof p.mimeType === 'string' && typeof p.thumbHashB64 === 'string'
-		&& Number.isFinite(p.createdAt)
-		&& isPositive(p.widthAspect) && isPositive(p.heightAspect);
-};
-
 const randomBelow = (n: number): number => new DataView(randomBytes(4).buffer).getUint32(0) % n;
 
 /**
@@ -111,30 +95,34 @@ const randomBelow = (n: number): number => new DataView(randomBytes(4).buffer).g
  */
 const randomPadding = (): string => toBase64Url(randomBytes(PADDING_BYTES_MIN + randomBelow(PADDING_BYTES_MAX - PADDING_BYTES_MIN + 1)));
 
+const placeTuple = (place: ReviewPlace): unknown[] => [place.googlePlaceId, place.appPlaceId, place.name, place.address];
+
+/** What buildReviewContent refuses, without building anything. Throws TypeError. */
+const assertReviewContentInput = ({ rating, text, place, photos = [] }: ReviewContentInput): void => {
+	if (!isRating(rating)) throw new TypeError(`review: the rating must be an integer in ${RATING_MIN}..${RATING_MAX}`);
+	if (typeof text !== 'string') throw new TypeError('review: the text must be a string');
+	if (place && !isPlaceTuple(placeTuple(place))) throw new TypeError('review: every field of the place must be a string');
+	if (!photos.every(isImageFileRef)) throw new TypeError('review: a photo must be an image part with a file id, its key, a size and its layout');
+};
+
 /**
  * The content JSON: `[rating, padding, text]`, the place as a fourth element
  * when there is one, then each photo as an `{"image": [...]}` element. The
  * padding is random when the text is empty and empty otherwise.
  */
-export const buildReviewContent = ({ rating, text, place, photos = [] }: ReviewContentInput): string => {
-	if (!isRating(rating)) throw new TypeError(`review: the rating must be an integer in ${RATING_MIN}..${RATING_MAX}`);
-	if (typeof text !== 'string') throw new TypeError('review: the text must be a string');
+export const buildReviewContent = (input: ReviewContentInput): string => {
+	assertReviewContentInput(input);
+	const { rating, text, place, photos = [] } = input;
 	const content: unknown[] = [rating, text ? '' : randomPadding(), text];
-	if (place) {
-		const tuple = [place.googlePlaceId, place.appPlaceId, place.name, place.address];
-		if (!isPlaceTuple(tuple)) throw new TypeError('review: every field of the place must be a string');
-		content.push({ place: tuple });
-	}
-	for (const photo of photos) {
-		if (!isReviewPhoto(photo)) throw new TypeError('review: a photo must be an image part with a file id, its key, a size and its layout');
-		content.push(photoToWire(photo));
-	}
+	if (place) content.push({ place: placeTuple(place) });
+	for (const photo of photos) content.push(photoToWire(photo));
 	return JSON.stringify(content);
 };
 
 /**
  * Reads the content JSON. The place is the fourth element; the photos are the
- * well-formed `image` elements from the fourth on. Anything else there is
+ * `image` elements from the fourth on that imagePartFromWire admits as they
+ * are on the wire, with nothing coerced. Anything else there is
  * ignored (07 § decoders): a fourth element that is not a place, and a photo
  * that is not well formed, which leaves the rest of the review readable.
  * Throws ReviewContentError for anything that is not a review.
@@ -152,7 +140,7 @@ export const parseReviewContent = (json: string): ReviewContent => {
 	if (typeof text !== 'string') throw new ReviewContentError('review text must be a string');
 	const wire = extension && typeof extension === 'object' && !Array.isArray(extension) ? (extension as { place?: unknown }).place : null;
 	const place = isPlaceTuple(wire) ? { googlePlaceId: wire[0], appPlaceId: wire[1], name: wire[2], address: wire[3] } : null;
-	const photos = value.slice(3).map(photoFromWire).filter(isReviewPhoto);
+	const photos = value.slice(3).map(imagePartFromWire).filter((photo) => photo !== null);
 	return { rating, text, place, photos };
 };
 
@@ -973,11 +961,13 @@ const isStaleBase = (rejection: WriteRejection) =>
  * Edits the identity's review: reads the tip and the list row, opens the
  * review key with the stored review list key, writes the new revision. A
  * stale base (another device edited meanwhile) is re-read and retried.
+ * `photos` left out keeps the tip's photos, `[]` removes them; the rest of
+ * the content is the change as given (no place for none).
  */
 export const editReview = async (ctx: ReviewContext, reviewHash: string, change: ReviewContentInput): Promise<ReviewWrite> => {
 	assertContext(ctx);
 	assertReviewHash(reviewHash);
-	buildReviewContent(change);
+	assertReviewContentInput(change);
 	const loaded = await loadReviewListKey(ctx.storage);
 	if (loaded.kind !== 'found') return { kind: 'no_list_key', detail: loaded };
 	const [list, tip] = await Promise.all([readOwn<ReviewListRow>(ctx, 'review_list', reviewHash), readOwn<ReviewRow>(ctx, 'review', reviewHash)]);
@@ -989,8 +979,18 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 	for (let attempt = 1; ; attempt++) {
 		if (current.kind !== 'found') return { kind: current.kind, detail: current };
 		if (current.row.deleted_flag) return { kind: 'deleted' };
+		// Photos left out are the tip's, read again with each tip.
+		let photos = change.photos;
+		if (photos === undefined) {
+			try {
+				photos = (await openReviewContent(opened.reviewKey, current.row.content_b64 ?? '')).photos;
+			} catch (error) {
+				return { kind: 'undecryptable', detail: error };
+			}
+		}
 		const { review } = await buildReviewEdit(ctx.identity, current.row, opened.reviewKey, {
 			...change,
+			photos,
 			ownerTimestamp: Math.max(nowOf(ctx), current.row.owner_timestamp + 1),
 		});
 		const outcome = await tryIngest(ctx, [rowMutation('review', review, 'update')]);

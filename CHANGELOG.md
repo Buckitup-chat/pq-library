@@ -14,7 +14,12 @@ dist-tag.
   as one `{"image": [...]}` element each. A reader from before photos still
   reads rating, text and place. A malformed photo is skipped on read and
   refused on write; an opened photo carries the author as `uploaderHash`.
-  An edit writes the photos it is given. See [Reviews](docs/reviews.md#photos).
+  `editReview` keeps the photos when `photos` is left out and removes them
+  on `[]`. See [Reviews](docs/reviews.md#photos).
+- `content`: `isImageFileRef` (an image part with a valid file id, key, size
+  and layout) and `imagePartFromWire` (one `{"image": [...]}` element held to
+  that, nothing coerced). Message decoding is unchanged.
+- `fileCrypto`: `isFileId`.
 
 ## [1.8.0] - 2026-12-20
 

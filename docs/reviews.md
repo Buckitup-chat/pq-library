@@ -54,10 +54,12 @@ write token; writing with one is ([invite_only venues](#writing-in-an-invite_onl
 
 `parseReviewContent` reads the first three elements, the place and the
 photos, and ignores anything else, as the contract asks of decoders. A rating
-outside 1–5 or not an integer is a `ReviewContentError`. A photo that is not
-well formed (file id `f_` + 32 hex, a 32-byte key, an integer size, positive
-aspects) is skipped and the rest of the review reads; the builders throw
-`TypeError` on one. A reader from before photos reads rating, text and place
+outside 1–5 or not an integer is a `ReviewContentError`. A photo element is
+held to its wire form (`imagePartFromWire`, `isImageFileRef` in `content`):
+one `image` key, file id `f_` + 32 hex, a 32-byte key, an integer size,
+positive aspects, string name, MIME type and ThumbHash, nothing coerced as the
+message decoder does. One that is not is skipped and the rest of the review
+reads; the builders throw `TypeError` on the same photo. A reader from before photos reads rating, text and place
 as before: they keep their positions, and each photo is one more element it
 ignores.
 
@@ -100,7 +102,7 @@ The reading calls (`readReviewListKey`, `readContactReviews`) need only
 | Call | Writes |
 | --- | --- |
 | `writeContactsReview(ctx, { originHash, rating, text, place?, photos? }, { nonce? })` | the list key first when the author has none (`listKeyCreated`), then the review and its list row |
-| `editReview(ctx, reviewHash, { rating, text, place?, photos? })` | a new revision: the content it is given, whole, under the same review key (pass the current place and photos to keep them), `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
+| `editReview(ctx, reviewHash, { rating, text, place?, photos? })` | a new revision under the same review key: the content it is given, except that `photos` left out keeps the tip's photos (read again on a retry) and `[]` removes them; a place left out is removed; `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
 | `deleteReview(ctx, reviewHash)` | the review with `deleted_flag`, then the list row with `deleted_flag`; calling it again finishes an incomplete deletion |
 
 A deleted revision keeps its `content_b64` and the list row its `password_b64`:

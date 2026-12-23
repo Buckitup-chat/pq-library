@@ -19,6 +19,9 @@ export const generateEncSecret = (): Uint8Array => randomBytes(32);
 /** 'f_' + UUIDv7 hex, dashes stripped — matches the server CHECK ^f_[a-f0-9]{32}$. */
 export const newFileId = (uuidV7: string): string => 'f_' + uuidV7.replace(/-/g, '');
 
+/** A file id as the server CHECK admits it: ^f_[a-f0-9]{32}$. */
+export const isFileId = (s: unknown): s is string => typeof s === 'string' && /^f_[a-f0-9]{32}$/.test(s);
+
 /** A chunk sealed under the file's secret: nonce(12) || ciphertext || tag(16). */
 export const encryptChunk = sealAesGcm;
 
