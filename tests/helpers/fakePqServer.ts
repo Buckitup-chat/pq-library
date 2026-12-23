@@ -24,8 +24,8 @@ const KEYS: Record<string, string[]> = {
 	vouch_tokens: ['kind', 'issuer_hash', 'subject_hash'],
 	origins: ['origin_hash'],
 	origin_settings: ['origin_hash', 'key'],
-	review: ['review_hash'],
-	review_list: ['user_hash', 'review_hash'],
+	contact_review: ['review_hash'],
+	contact_review_list: ['user_hash', 'review_hash'],
 	dialog_keys: ['dialog_hash', 'sender_hash'],
 	dialog_messages: ['message_id'],
 };
@@ -38,8 +38,8 @@ const SHAPE_NAMES: Record<string, string> = {
 	user_storage: 'user_storage',
 	origins: 'origin',
 	origin_settings: 'origin_setting',
-	review: 'review',
-	review_list: 'review_list',
+	contact_review: 'contact_review',
+	contact_review_list: 'contact_review_list',
 	dialog_keys: 'dialog_keys',
 	dialog_messages: 'dialog_messages',
 };
@@ -206,8 +206,8 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				const origin = tables.get('origins')!.get(String(row.origin_hash));
 				return [pkeyOf(row.origin_hash), pkeyOf(origin?.owner_hash)];
 			}
-			case 'review': return type === 'insert' ? [pkeyOf(row.author_hash)] : [pkeyOf(existing?.author_hash)];
-			case 'review_list': return [pkeyOf(row.user_hash)];
+			case 'contact_review': return type === 'insert' ? [pkeyOf(row.author_hash)] : [pkeyOf(existing?.author_hash)];
+			case 'contact_review_list': return [pkeyOf(row.user_hash)];
 			default: return [];
 		}
 	};
@@ -252,24 +252,20 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				if (type === 'insert') return signedBy(relation, row, row.origin_hash) ? null : badSignature();
 				return signedBy(relation, row, row.origin_hash) || signedBy(relation, row, owner) ? null : badSignature();
 			}
-			// The contacts-only rules of chat's Review.Validation and ReviewList.Validation; no moderation pipeline.
-			case 'review': {
+			// chat ContactReview.Validation and ContactReviewList.Validation; never moderated.
+			case 'contact_review': {
 				if (!tables.get('origins')!.has(String(row.origin_hash))) return validation({ origin_hash: ['origin does not exist'] });
-				if (type === 'update' && existing) {
-					if (wireBool(row.contacts_only_flag) !== wireBool(existing.contacts_only_flag)) return validation({ contacts_only_flag: ['cannot change'] });
-					if (row.parent_sign_hash !== existing.sign_hash) return validation({ parent_sign_hash: ['does not match current version'] });
+				if (type === 'insert' && existing) {
+					for (const field of ['author_hash', 'origin_hash']) if (row[field] !== existing[field]) return validation({ [field]: ['cannot change'] });
 				}
+				if (type === 'update' && existing && row.parent_sign_hash !== existing.sign_hash) return validation({ parent_sign_hash: ['does not match current version'] });
 				return signedBy(relation, row, row.author_hash) ? null : badSignature();
 			}
-			case 'review_list': {
-				const review = tables.get('review')!.get(String(row.review_hash));
-				if (!review) return validation({ review_hash: ['review or origin not found'] });
+			case 'contact_review_list': {
+				const review = tables.get('contact_review')!.get(String(row.review_hash));
+				if (!review) return validation({ review_hash: ['contact review does not exist'] });
 				if (row.user_hash !== review.author_hash) return validation({ user_hash: ["does not match the review's author"] });
 				if (row.origin_hash !== review.origin_hash) return validation({ origin_hash: ["does not match the review's origin"] });
-				if (!wireBool(review.contacts_only_flag)) return refuseText('fake server: only contacts-only reviews take review_list rows');
-				for (const proof of ['review_password_sign_hash', 'post_right_sign_hash', 'revoke_right_sign_hash']) {
-					if (row[proof] !== null && row[proof] !== undefined) return validation({ [proof]: ['review is for contacts only'] });
-				}
 				return signedBy(relation, row, row.user_hash) ? null : badSignature();
 			}
 			default:
@@ -290,7 +286,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const prover = proverFor(relation, type, row, existing).find((pkey) => proves(challenge, signature, pkey));
 		if (!prover) return refuseText('Invalid operation');
 		if (denied.has(userHashOf(toBytes(prover)))) return refuse(403, { error: 'not_in_trust_chain', max_depth: 7 });
-		if (relation === 'review' && type === 'insert') {
+		if (relation === 'contact_review' && type === 'insert') {
 			const gated = reviewGate(row, nonce);
 			if (gated) return gated;
 		}
@@ -312,7 +308,7 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		for (const field of [...Object.keys(SIGNABLE[relation]), 'sign_b64', ...(row.sign_hash !== undefined ? ['sign_hash'] : [])]) stored[field] = row[field];
 		table.set(key, stored);
 		// Review.Validation.link_token_if_nonce, in the insert's transaction: the gate passed only a live, unused token.
-		if (relation === 'review' && type === 'insert' && nonce !== null) reviewTokens.get(nonce)!.reviewHash = String(row.review_hash);
+		if (relation === 'contact_review' && type === 'insert' && nonce !== null) reviewTokens.get(nonce)!.reviewHash = String(row.review_hash);
 		staged.push({ table: relation, key, operation: type === 'insert' ? 'insert' : 'update', value: stored });
 		return null;
 	};

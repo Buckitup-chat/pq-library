@@ -6,9 +6,9 @@ part is in [`content`](../src/content.ts). The service contract is
 `pq_review_contacts.done.md` in the service repository; the content array is
 `pq_review_moderation.done.md#content-model`.
 
-The module covers contacts-only reviews (`review.contacts_only_flag`): a
-review the author's contacts read and nobody else, the origin included. It
-never enters moderation. Public reviews and the moderation pipeline
+The module covers contact reviews (the `contact_review` and
+`contact_review_list` tables): a review the author's contacts read and nobody
+else, the origin included. It never enters moderation. Public reviews and the moderation pipeline
 (candidates, rights, public passwords) are not in the SDK, nor is getting a
 write token; writing with one is ([invite_only venues](#writing-in-an-invite_only-venue)).
 
@@ -16,16 +16,17 @@ write token; writing with one is ([invite_only venues](#writing-in-an-invite_onl
 
 | Row | Signed by | Holds |
 | --- | --- | --- |
-| `review` (`rv_` + 128 hex, sign hash `rvs_`) | the author | `content_b64`: the content sealed under the review's own key; `contacts_only_flag` true |
-| `review_list` (`user_hash`, `review_hash`; sign hash `rvls_`) | the author | `password_b64`: the review's key sealed under the author's review list key; the three proof hashes null |
+| `contact_review` (`crv_` + 128 hex, sign hash `crvs_`) | the author | `content_b64`: the content sealed under the review's own key |
+| `contact_review_list` (`user_hash`, `review_hash`; sign hash `crvls_`) | the author | `password_b64`: the review's key sealed under the author's review list key; no moderation proofs |
 
 - Sealing is AES-256-GCM, `nonce(12) || ciphertext || tag(16)`, padded base64.
   Review keys and the list key are 32 random bytes; `review_hash` is
-  `rv_` + hex of 64 random bytes.
-- `contacts_only_flag` is set at insert and never changes. The canonical
-  payload carries it only when it is true (`SIGNED_WHEN_TRUE` in `schema`), so a
-  review signed without it verifies whether the server serves the column as
-  `f` or not at all.
+  `crv_` + hex of 64 random bytes.
+- Every column but `sign_b64` and `sign_hash` is signed. The signature payload
+  names no table, so the `crv_` prefix of the signed `review_hash` is what keeps
+  a contact review from passing for a public `review`. `author_hash` and
+  `origin_hash` never change: the service refuses an insert of a known
+  `review_hash` with other ones (`cannot change`).
 - The review is written before its list row: the service binds the list row
   to the review's author and origin. Each goes in a request of its own; a
   repeat of a committed write (answered `exists` or `timestamp not newer`)
@@ -213,7 +214,7 @@ the list rows.
 `accountHashes`:
 
 1. A new key is stored with the old one as `previous_key_b64`.
-2. Every own live `review_list` row is re-sealed under the new key in one
+2. Every own live `contact_review_list` row is re-sealed under the new key in one
    `/ingest`. A deleted row (it keeps its `password_b64`), one that does not
    verify, and one no old key opens are left as they are and reported in
    `skipped`.
@@ -223,6 +224,15 @@ the list rows.
    cleared.
 4. The new key is sent to `accountHashes`.
 
+**Known limit (not covered by the fake server's guarantees).** The service
+keeps no list key, so nothing orders another device's write against the
+rotation. A device that loaded the old key before step 1 and writes a review
+after the last read of step 3 lands a list row under the old key: the new
+key's holders cannot open it (`readContactReviews` rejects the list row as
+`undecryptable`), a removed contact who kept the old key can, a later
+rotation skips it as `undecryptable`, and the author cannot edit it. Rotate
+while the author's other devices are not writing reviews.
+
 An interrupted rotation is finished by calling it again: it resumes with the
 stored new key, which nobody has been sent yet. A removed contact keeps what it
 has read already; the service keeps no contact list, so this is the only
@@ -231,8 +241,11 @@ revocation there is.
 ## Reading
 
 `readContactReviews(ctx, contactHash, listKey, { card })` reads
-`review_list where user_hash = '<contact>'`, then `review where origin_hash = '<origin>'`
-for each origin the list names, and opens them with `openContactReviews`:
+`contact_review_list where user_hash = '<contact>'`, then
+`contact_review where origin_hash = '<origin>'` for each origin the list
+names, and opens them with `openContactReviews`. It reads contact reviews
+only: a contact's public reviews (`review`, `review_list`) are not read, even
+though the same list key opens them, and every result has `contactsOnly: true`.
 
 - every row must verify against the contact's verified card;
 - a list row of another user, a review of another author, and a review at
@@ -242,7 +255,7 @@ for each origin the list names, and opens them with `openContactReviews`:
 
 The reads that depend only on the contact's hash go out together: the card
 and `dialog_keys` in `readReviewListKey` (`dialog_messages` only once the row
-opened a key); the card and `review_list` in `readContactReviews`. When
+opened a key); the card and `contact_review_list` in `readContactReviews`. When
 several fail, the one reported is the first in that order, the same as
 reading them one by one.
 

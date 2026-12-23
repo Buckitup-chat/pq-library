@@ -61,7 +61,7 @@ interface LofiVault {
 	lock(): unknown;
 }
 
-interface RawStorage {
+export interface RawStorage {
 	get(key: string): Promise<unknown>;
 	set(key: string, value: unknown): Promise<unknown>;
 	remove(key: string): Promise<unknown>;
@@ -100,6 +100,10 @@ const vaultKeyOf = (vaultId: string) => `local-vault-${vaultId}`;
 
 export const prfLockOf = async (vaultId: string | null | undefined): Promise<PrfLockRecord | null> =>
 	vaultId ? (((await (await vaultStorage()).get(lockKeyOf(vaultId))) as PrfLockRecord | undefined) ?? null) : null;
+
+/** Whether the vault's stored entries are on this device (without opening it), as openPrfVault requires. */
+export const prfVaultStored = async (vaultId: string): Promise<boolean> =>
+	!!((await (await vaultStorage()).get(vaultKeyOf(vaultId))) as { data?: unknown } | undefined)?.data;
 
 export const newPrfVaultId = (): string => {
 	const bytes = crypto.getRandomValues(new Uint8Array(12));
@@ -546,6 +550,16 @@ export const readAccountSeed = async (vault: VaultEntries, expected: ExpectedPub
 	const { keys, seed } = await readVaultAccount(vault, expected);
 	wipeIdentityKeys(keys);
 	return seed;
+};
+
+/**
+ * The identity keys and whether the vault holds a whole account (a seed,
+ * checked against the keys in the same read and wiped), in one read.
+ */
+export const readIdentityKeysWhole = async (vault: VaultEntries, expected: ExpectedPublicKeys = {}): Promise<{ keys: IdentityKeys; whole: boolean }> => {
+	const { keys, seed } = await readVaultAccount(vault, expected);
+	seed?.fill(0);
+	return { keys, whole: seed !== null };
 };
 
 export const openVaultIdentity = async (vault: VaultEntries, expected: ExpectedPublicKeys = {}): Promise<IdentityHandle> => {
