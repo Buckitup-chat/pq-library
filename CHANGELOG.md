@@ -4,6 +4,18 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [Unreleased]
+
+### Added
+
+- `reviews`: photos. `photos` in `ReviewContentInput`, `ReviewContent` and
+  `OpenedReview` (`[]` when absent): message `image` parts (`ReviewPhoto`),
+  uploaded with `uploadFileChunks` as for a message, written after the place
+  as one `{"image": [...]}` element each. A reader from before photos still
+  reads rating, text and place. A malformed photo is skipped on read and
+  refused on write; an opened photo carries the author as `uploaderHash`.
+  An edit writes the photos it is given. See [Reviews](docs/reviews.md#photos).
+
 ## [1.8.0] - 2026-12-20
 
 ### Added

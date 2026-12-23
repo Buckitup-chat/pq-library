@@ -15,7 +15,7 @@
 import { bytesToHex, randomBytes } from '@noble/hashes/utils';
 import { openAesGcm, sealAesGcm } from './aesGcm.js';
 import { readVerifiedCard, type CardCache, type CardRead } from './cardCache.js';
-import { isKey32B64, type ContentPart, type ReviewListKeyPart } from './content.js';
+import { isKey32B64, photoFromWire, photoToWire, type ContentPart, type ImagePart, type ReviewListKeyPart } from './content.js';
 import { createDialogReader } from './dialogReader.js';
 import { nowSeconds, sendMessage, type SendResult } from './dialogSend.js';
 import { dialogHash } from './dialogs.js';
@@ -52,17 +52,30 @@ export interface ReviewPlace {
 	address: string;
 }
 
+/**
+ * A photo of a review: the message `image` part (07 § image) as it is, an
+ * out-of-band file reference with its layout. The caller uploads the bytes
+ * with fileUpload's uploadFileChunks, as for a message photo, and passes the
+ * part; a reader downloads it the same way, with the review's author as the
+ * uploader.
+ */
+export type ReviewPhoto = ImagePart;
+
 export interface ReviewContentInput {
 	rating: number;
 	/** '' for a rating-only review. */
 	text: string;
 	place?: ReviewPlace | null;
+	/** In order; absent or empty for none. An edit writes the photos it is given: pass the current ones to keep them. */
+	photos?: readonly ReviewPhoto[];
 }
 
 export interface ReviewContent {
 	rating: number;
 	text: string;
 	place: ReviewPlace | null;
+	/** [] when the review has none. */
+	photos: ReviewPhoto[];
 }
 
 export class ReviewContentError extends Error {}
@@ -72,6 +85,22 @@ const isRating = (rating: unknown): rating is number =>
 
 const isPlaceTuple = (wire: unknown): wire is [string, string, string, string, ...unknown[]] =>
 	Array.isArray(wire) && wire.length >= 4 && wire.slice(0, 4).every((v) => typeof v === 'string');
+
+const FILE_ID = /^f_[0-9a-f]{32}$/;
+const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+
+/** A photo a review may carry: an image part whose file id, key, size and layout are well formed. */
+const isReviewPhoto = (photo: unknown): photo is ReviewPhoto => {
+	if (photo === null || typeof photo !== 'object') return false;
+	const p = photo as Partial<ImagePart>;
+	return p.kind === 'image'
+		&& typeof p.fileId === 'string' && FILE_ID.test(p.fileId)
+		&& isKey32B64(p.encSecretB64, { padding: 'optional' })
+		&& Number.isSafeInteger(p.size) && (p.size as number) >= 0
+		&& typeof p.name === 'string' && typeof p.mimeType === 'string' && typeof p.thumbHashB64 === 'string'
+		&& Number.isFinite(p.createdAt)
+		&& isPositive(p.widthAspect) && isPositive(p.heightAspect);
+};
 
 const randomBelow = (n: number): number => new DataView(randomBytes(4).buffer).getUint32(0) % n;
 
@@ -83,11 +112,11 @@ const randomBelow = (n: number): number => new DataView(randomBytes(4).buffer).g
 const randomPadding = (): string => toBase64Url(randomBytes(PADDING_BYTES_MIN + randomBelow(PADDING_BYTES_MAX - PADDING_BYTES_MIN + 1)));
 
 /**
- * The content JSON: `[rating, padding, text]`, and the place as a fourth
- * element when there is one. The padding is random when the text is empty and
- * empty otherwise.
+ * The content JSON: `[rating, padding, text]`, the place as a fourth element
+ * when there is one, then each photo as an `{"image": [...]}` element. The
+ * padding is random when the text is empty and empty otherwise.
  */
-export const buildReviewContent = ({ rating, text, place }: ReviewContentInput): string => {
+export const buildReviewContent = ({ rating, text, place, photos = [] }: ReviewContentInput): string => {
 	if (!isRating(rating)) throw new TypeError(`review: the rating must be an integer in ${RATING_MIN}..${RATING_MAX}`);
 	if (typeof text !== 'string') throw new TypeError('review: the text must be a string');
 	const content: unknown[] = [rating, text ? '' : randomPadding(), text];
@@ -96,12 +125,18 @@ export const buildReviewContent = ({ rating, text, place }: ReviewContentInput):
 		if (!isPlaceTuple(tuple)) throw new TypeError('review: every field of the place must be a string');
 		content.push({ place: tuple });
 	}
+	for (const photo of photos) {
+		if (!isReviewPhoto(photo)) throw new TypeError('review: a photo must be an image part with a file id, its key, a size and its layout');
+		content.push(photoToWire(photo));
+	}
 	return JSON.stringify(content);
 };
 
 /**
- * Reads the content JSON. Elements past the ones this build knows are
- * ignored (07 § decoders), and so is a fourth element that is not a place.
+ * Reads the content JSON. The place is the fourth element; the photos are the
+ * well-formed `image` elements from the fourth on. Anything else there is
+ * ignored (07 § decoders): a fourth element that is not a place, and a photo
+ * that is not well formed, which leaves the rest of the review readable.
  * Throws ReviewContentError for anything that is not a review.
  */
 export const parseReviewContent = (json: string): ReviewContent => {
@@ -117,7 +152,8 @@ export const parseReviewContent = (json: string): ReviewContent => {
 	if (typeof text !== 'string') throw new ReviewContentError('review text must be a string');
 	const wire = extension && typeof extension === 'object' && !Array.isArray(extension) ? (extension as { place?: unknown }).place : null;
 	const place = isPlaceTuple(wire) ? { googlePlaceId: wire[0], appPlaceId: wire[1], name: wire[2], address: wire[3] } : null;
-	return { rating, text, place };
+	const photos = value.slice(3).map(photoFromWire).filter(isReviewPhoto);
+	return { rating, text, place, photos };
 };
 
 // --- Keys and sealing ---
@@ -445,6 +481,8 @@ export interface OpenedReview {
 	rating: number;
 	text: string;
 	place: ReviewPlace | null;
+	/** [] when the review has none. Each carries the author as its `uploaderHash`, the one whose manifest a reader accepts. */
+	photos: ReviewPhoto[];
 	contactsOnly: boolean;
 	/** The tip's owner_timestamp, seconds: the last edit, or the creation. */
 	ownerTimestamp: number;
@@ -561,6 +599,7 @@ export const openContactReviews = async ({
 			originHash: String(row.origin_hash),
 			authorHash: author,
 			...content,
+			photos: content.photos.map((photo) => ({ ...photo, uploaderHash: author })),
 			contactsOnly: wireBool(row.contacts_only_flag),
 			ownerTimestamp: Number(row.owner_timestamp),
 			edited: row.parent_sign_hash !== null && row.parent_sign_hash !== undefined,
