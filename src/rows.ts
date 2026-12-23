@@ -15,7 +15,6 @@ import {
 } from './signature.js';
 import {
 	ENUM_VALUES,
-	missingSignableFields,
 	SIGN_HASH_PREFIX,
 	SIGNABLE,
 	signableFields,
@@ -58,8 +57,8 @@ export type {
 	OriginRow,
 	OriginSettingRow,
 	ModerationMode,
-	ReviewRow,
-	ReviewListRow,
+	ContactReviewRow,
+	ContactReviewListRow,
 } from './types.js';
 
 export type RowVerdict =
@@ -79,13 +78,13 @@ const schemaOf = (relation: string): SignableSchema => {
 	return schema;
 };
 
-/** Throws for a relation the signable-field table does not know. */
-const assertKnownRelation = (relation: string): void => void schemaOf(relation);
-
 export const rowSignableFields = (relation: string, row: Record<string, unknown>): SignableFields => {
-	assertKnownRelation(relation);
+	const schema = schemaOf(relation);
 	const fields = signableFields(relation, row);
-	if (!fields) throw new TypeError(`${relation} row lacks signable field(s): ${missingSignableFields(relation, row).join(', ')}`);
+	if (!fields) {
+		const missing = Object.keys(schema).filter((field) => !(field in row));
+		throw new TypeError(`${relation} row lacks signable field(s): ${missing.join(', ')}`);
+	}
 	for (const [field, allowed] of Object.entries(ENUM_VALUES[relation] ?? {})) {
 		if (!allowed.includes(fields[field] as string)) {
 			throw new TypeError(`${relation}.${field} must be one of ${allowed.join(', ')}, got ${JSON.stringify(fields[field])}`);
@@ -112,7 +111,7 @@ export const verifyRow = (
 	row: Record<string, unknown>,
 	signPkey: string | Uint8Array,
 ): RowVerdict => {
-	assertKnownRelation(relation);
+	schemaOf(relation);
 	const signB64 = row.sign_b64;
 	if (!signB64 || (typeof signB64 !== 'string' && !(signB64 instanceof Uint8Array))) {
 		return { status: 'invalid', reason: 'missing_signature' };
@@ -151,8 +150,8 @@ const MUTATION_KEYS: Record<string, readonly string[]> = {
 	vouch_tokens: ['kind', 'issuer_hash', 'subject_hash'],
 	origins: ['origin_hash'],
 	origin_settings: ['origin_hash', 'key'],
-	review: ['review_hash'],
-	review_list: ['user_hash', 'review_hash'],
+	contact_review: ['review_hash'],
+	contact_review_list: ['user_hash', 'review_hash'],
 };
 
 export type RowMutation =
@@ -163,11 +162,11 @@ export const rowMutation = (relation: string, signedRow: Record<string, unknown>
 	const schema = schemaOf(relation);
 	const signB64 = signedRow.sign_b64;
 	if (typeof signB64 !== 'string' || !signB64) throw new TypeError(`${relation} mutation: the row is not signed`);
-	const missing = missingSignableFields(relation, signedRow);
-	if (missing.length) throw new TypeError(`${relation} mutation: the row lacks ${missing.join(', ')}`);
 	const wire: Record<string, unknown> = {};
-	// An absent SIGNED_WHEN_TRUE column stays absent: the server defaults it to false.
-	for (const field of Object.keys(schema)) if (field in signedRow) wire[field] = signedRow[field];
+	for (const field of Object.keys(schema)) {
+		if (!(field in signedRow)) throw new TypeError(`${relation} mutation: the row lacks ${field}`);
+		wire[field] = signedRow[field];
+	}
 	wire.sign_b64 = signB64;
 	const prefix = SIGN_HASH_PREFIX[relation];
 	if (prefix) wire.sign_hash = deriveSignHash(prefix, signB64);

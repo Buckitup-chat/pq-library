@@ -15,13 +15,12 @@
 import {
 	SIGNABLE,
 	ENUM_VALUES,
-	SIGNED_WHEN_TRUE,
 	SIGN_HASH_PREFIX,
 	type FieldType,
 	type SignableSchema,
 } from './schema.generated.js';
 
-export { SIGNABLE, ENUM_VALUES, SIGNED_WHEN_TRUE, SIGN_HASH_PREFIX, type FieldType, type SignableSchema };
+export { SIGNABLE, ENUM_VALUES, SIGN_HASH_PREFIX, type FieldType, type SignableSchema };
 
 /**
  * What a Postgres boolean means after a trip through the wire.
@@ -51,22 +50,11 @@ const coerce = (value: unknown, type: FieldType): unknown => {
 	}
 };
 
-/** A column the payload carries only when it is true (SIGNED_WHEN_TRUE). */
-export const isSignedWhenTrue = (relation: string, field: string): boolean => SIGNED_WHEN_TRUE[relation]?.includes(field) ?? false;
-
-/** The signed columns a row lacks, in schema order; a SIGNED_WHEN_TRUE column may be absent. */
-export const missingSignableFields = (relation: string, row: Record<string, unknown>): string[] =>
-	Object.keys(SIGNABLE[relation] ?? {}).filter((field) => !(field in row) && !isSignedWhenTrue(relation, field));
-
 /**
  * The exact signable fields of a row, typed and normalized. Returns null when
  * a signed column is absent: a payload missing a field the signer included
  * cannot verify, and guessing at it would turn a data-shape bug into a
  * spurious "bad signature".
- *
- * A SIGNED_WHEN_TRUE column is the exception: the server signs it only when it
- * is true, so that rows signed before the column existed keep verifying. It
- * goes in as `true` or not at all, and its absence means false.
  */
 export const signableFields = (
 	relation: keyof typeof SIGNABLE | string,
@@ -76,10 +64,6 @@ export const signableFields = (
 	if (!schema) return null;
 	const out: Record<string, unknown> = {};
 	for (const [field, type] of Object.entries(schema)) {
-		if (isSignedWhenTrue(relation, field)) {
-			if (wireBool(row[field])) out[field] = true;
-			continue;
-		}
 		if (!(field in row)) return null;
 		out[field] = coerce(row[field], type);
 	}

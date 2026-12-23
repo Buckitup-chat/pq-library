@@ -1,13 +1,13 @@
 // Contacts-only reviews (chat repo: docs/pq/reqs/reviews/
 // pq_review_contacts_only.in_progress.md, pq_review_contacts.done.md).
 //
-// A review is a `review` row whose content is sealed under a key of its own.
-// The author's `review_list` row carries that key sealed under the author's
-// review list key, and the list key reaches each contact as a
-// `review_list_key` dialog message. A contacts-only review
-// (contacts_only_flag) never enters the origin's moderation: its list row
-// carries no proofs, and nobody without the list key reads it, the origin
-// included.
+// A review is a `contact_review` row (`crv_` hash) whose content is sealed
+// under a key of its own. The author's `contact_review_list` row carries that
+// key sealed under the author's review list key, and the list key reaches
+// each contact as a `review_list_key` dialog message. A contact review never
+// enters the origin's moderation: the tables that publish or moderate a
+// review refer to `review` only, and nobody without the list key reads it,
+// the origin included.
 //
 // Pure builders and openers first, then thin helpers over a transport in the
 // style of origins.ts. Keys are returned only where the caller asked for one;
@@ -25,10 +25,10 @@ import type { ReadSessions } from './readSessions.js';
 import { rowMutation, toBase64, toBase64Unpadded, toBase64Url, toBytes, verifyRow, wireBool, type RowMutation, type RowVerdict } from './rows.js';
 import type { JsonRecord, StorageRead, StorageWrite, UserStorage } from './storage.js';
 import { assertWriteNonce, type IngestOptions, type Transport, type WriteRejection } from './transport.js';
-import type { DialogKeyRow, DialogMessageRow, ReviewListRow, ReviewRow, UserCardRow, UserStorageRow } from './types.js';
+import type { DialogKeyRow, DialogMessageRow, ContactReviewListRow, ContactReviewRow, UserCardRow, UserStorageRow } from './types.js';
 import { verifyUserCard } from './verifyCard.js';
 
-export type { ReviewListRow, ReviewRow };
+export type { ContactReviewListRow, ContactReviewRow };
 
 export const RATING_MIN = 1;
 export const RATING_MAX = 5;
@@ -37,8 +37,8 @@ export const PADDING_BYTES_MIN = 20;
 export const PADDING_BYTES_MAX = 200;
 
 const KEY_BYTES = 32;
-const REVIEW_HASH = /^rv_[0-9a-f]{128}$/;
-const REVIEW_SIGN_HASH = /^rvs_[0-9a-f]{128}$/;
+const REVIEW_HASH = /^crv_[0-9a-f]{128}$/;
+const REVIEW_SIGN_HASH = /^crvs_[0-9a-f]{128}$/;
 
 // --- Content ---
 
@@ -132,10 +132,10 @@ const assertTimestamp = (ownerTimestamp: number) => {
 
 const keyList = (keys: Uint8Array | readonly Uint8Array[]): Uint8Array[] => (keys instanceof Uint8Array ? [keys] : [...keys]);
 
-type Relation = 'review' | 'review_list';
+type Relation = 'contact_review' | 'contact_review_list';
 
 /** The user a row belongs to: a review's author, a list row's user. */
-const ownerOf = (relation: Relation, row: Record<string, unknown>) => (relation === 'review' ? row.author_hash : row.user_hash);
+const ownerOf = (relation: Relation, row: Record<string, unknown>) => (relation === 'contact_review' ? row.author_hash : row.user_hash);
 
 /** A revision of `current` at `ownerTimestamp` is the author's to write: their own row, at a newer timestamp. */
 const assertRevisable = (author: IdentityHandle, relation: Relation, current: Record<string, unknown>, ownerTimestamp: number) => {
@@ -146,8 +146,8 @@ const assertRevisable = (author: IdentityHandle, relation: Relation, current: Re
 	}
 };
 
-/** `rv_` + 128 hex: 64 random bytes. */
-export const newReviewHash = (): string => 'rv_' + bytesToHex(randomBytes(64));
+/** `crv_` + 128 hex: 64 random bytes. The prefix keeps a contact review's signature from passing for a public `review`. */
+export const newReviewHash = (): string => 'crv_' + bytesToHex(randomBytes(64));
 
 /** A fresh review list key: 32 random bytes. */
 export const newReviewListKey = (): Uint8Array => randomBytes(KEY_BYTES);
@@ -244,8 +244,8 @@ export interface ContactsReviewInput extends ReviewContentInput {
 }
 
 export interface BuiltReview {
-	review: ReviewRow;
-	list: ReviewListRow;
+	review: ContactReviewRow;
+	list: ContactReviewListRow;
 	/** [review, list]: the review is ingested first, its list row refers to it. */
 	mutations: [RowMutation, RowMutation];
 	/** The review's own key. The list row holds it sealed; keep it only as long as you need it. */
@@ -264,39 +264,34 @@ export const buildContactsReview = async (author: IdentityHandle, listKey: Uint8
 	const json = buildReviewContent(input);
 	const reviewKey = randomBytes(KEY_BYTES);
 	const reviewHash = newReviewHash();
-	const review = signed<ReviewRow>(author, 'review', {
+	const review = signed<ContactReviewRow>(author, 'contact_review', {
 		review_hash: reviewHash,
 		origin_hash: input.originHash,
 		author_hash: author.userHash,
 		content_b64: await sealReviewContent(reviewKey, json),
-		contacts_only_flag: true,
 		deleted_flag: false,
 		parent_sign_hash: null,
 		owner_timestamp: input.ownerTimestamp,
 	});
-	const list = signed<ReviewListRow>(author, 'review_list', {
+	const list = signed<ContactReviewListRow>(author, 'contact_review_list', {
 		user_hash: author.userHash,
 		review_hash: reviewHash,
 		origin_hash: input.originHash,
 		password_b64: await sealReviewKey(listKey, reviewKey),
-		review_password_sign_hash: null,
-		post_right_sign_hash: null,
-		revoke_right_sign_hash: null,
 		deleted_flag: false,
 		owner_timestamp: input.ownerTimestamp,
 	});
-	return { review, list, mutations: [rowMutation('review', review), rowMutation('review_list', list)], reviewKey };
+	return { review, list, mutations: [rowMutation('contact_review', review), rowMutation('contact_review_list', list)], reviewKey };
 };
 
 /** The fields every revision keeps from the review it replaces. */
-const revisionBase = (author: IdentityHandle, current: ReviewRow, ownerTimestamp: number) => {
-	assertRevisable(author, 'review', current, ownerTimestamp);
+const revisionBase = (author: IdentityHandle, current: ContactReviewRow, ownerTimestamp: number) => {
+	assertRevisable(author, 'contact_review', current, ownerTimestamp);
 	if (typeof current.sign_hash !== 'string' || !REVIEW_SIGN_HASH.test(current.sign_hash)) throw new TypeError('review: a revision needs the signed tip it replaces');
 	return {
 		review_hash: current.review_hash,
 		origin_hash: current.origin_hash,
 		author_hash: current.author_hash,
-		contacts_only_flag: wireBool(current.contacts_only_flag),
 		parent_sign_hash: current.sign_hash,
 		owner_timestamp: ownerTimestamp,
 	};
@@ -313,18 +308,18 @@ export interface ReviewEditInput extends ReviewContentInput {
  */
 export const buildReviewEdit = async (
 	author: IdentityHandle,
-	current: ReviewRow,
+	current: ContactReviewRow,
 	reviewKey: Uint8Array,
 	input: ReviewEditInput,
-): Promise<{ review: ReviewRow; mutation: RowMutation }> => {
+): Promise<{ review: ContactReviewRow; mutation: RowMutation }> => {
 	const base = revisionBase(author, current, input.ownerTimestamp);
 	if (wireBool(current.deleted_flag)) throw new TypeError('review: a deleted review cannot be edited');
-	const review = signed<ReviewRow>(author, 'review', {
+	const review = signed<ContactReviewRow>(author, 'contact_review', {
 		...base,
 		content_b64: await sealReviewContent(reviewKey, buildReviewContent(input)),
 		deleted_flag: false,
 	});
-	return { review, mutation: rowMutation('review', review, 'update') };
+	return { review, mutation: rowMutation('contact_review', review, 'update') };
 };
 
 /**
@@ -336,43 +331,40 @@ export const buildReviewEdit = async (
  */
 export const buildReviewDeletion = (
 	author: IdentityHandle,
-	{ review, list }: { review: ReviewRow | null; list: ReviewListRow | null },
+	{ review, list }: { review: ContactReviewRow | null; list: ContactReviewListRow | null },
 	ownerTimestamp: number,
-): { review: ReviewRow | null; list: ReviewListRow | null; mutations: RowMutation[] } => {
+): { review: ContactReviewRow | null; list: ContactReviewListRow | null; mutations: RowMutation[] } => {
 	const mutations: RowMutation[] = [];
-	let deletedReview: ReviewRow | null = null;
-	let deletedList: ReviewListRow | null = null;
+	let deletedReview: ContactReviewRow | null = null;
+	let deletedList: ContactReviewListRow | null = null;
 	if (review && !wireBool(review.deleted_flag)) {
-		deletedReview = signed<ReviewRow>(author, 'review', {
+		deletedReview = signed<ContactReviewRow>(author, 'contact_review', {
 			...revisionBase(author, review, ownerTimestamp),
 			content_b64: review.content_b64,
 			deleted_flag: true,
 		});
-		mutations.push(rowMutation('review', deletedReview, 'update'));
+		mutations.push(rowMutation('contact_review', deletedReview, 'update'));
 	}
 	if (list && !wireBool(list.deleted_flag)) {
-		assertRevisable(author, 'review_list', list, ownerTimestamp);
-		deletedList = signed<ReviewListRow>(author, 'review_list', { ...listFields(list), deleted_flag: true, owner_timestamp: ownerTimestamp });
-		mutations.push(rowMutation('review_list', deletedList, 'update'));
+		assertRevisable(author, 'contact_review_list', list, ownerTimestamp);
+		deletedList = signed<ContactReviewListRow>(author, 'contact_review_list', { ...listFields(list), deleted_flag: true, owner_timestamp: ownerTimestamp });
+		mutations.push(rowMutation('contact_review_list', deletedList, 'update'));
 	}
 	return { review: deletedReview, list: deletedList, mutations };
 };
 
-const listFields = (row: ReviewListRow) => ({
+const listFields = (row: ContactReviewListRow) => ({
 	user_hash: row.user_hash,
 	review_hash: row.review_hash,
 	origin_hash: row.origin_hash,
 	password_b64: row.password_b64,
-	review_password_sign_hash: row.review_password_sign_hash ?? null,
-	post_right_sign_hash: row.post_right_sign_hash ?? null,
-	revoke_right_sign_hash: row.revoke_right_sign_hash ?? null,
 	deleted_flag: wireBool(row.deleted_flag),
 	owner_timestamp: Number(row.owner_timestamp),
 });
 
 export interface ListKeyRotation {
 	/** The rows re-sealed under the new key and signed, with their update mutations. */
-	rows: ReviewListRow[];
+	rows: ContactReviewListRow[];
 	mutations: RowMutation[];
 	/** Review hashes of rows already under the new key: nothing to write. */
 	current: string[];
@@ -392,7 +384,7 @@ export interface ListKeyRotation {
  */
 export const buildListKeyRotation = async (
 	author: IdentityHandle,
-	rows: readonly ReviewListRow[],
+	rows: readonly ContactReviewListRow[],
 	oldKeys: Uint8Array | readonly Uint8Array[],
 	newKey: Uint8Array,
 	ownerTimestamp: number,
@@ -408,7 +400,7 @@ export const buildListKeyRotation = async (
 			out.skipped.push({ reviewHash, reason: 'not_own' });
 			continue;
 		}
-		if (verifyRow('review_list', row, author.signPkey).status !== 'ok') {
+		if (verifyRow('contact_review_list', row, author.signPkey).status !== 'ok') {
 			out.skipped.push({ reviewHash, reason: 'unverified' });
 			continue;
 		}
@@ -425,13 +417,13 @@ export const buildListKeyRotation = async (
 			out.skipped.push({ reviewHash, reason: 'undecryptable' });
 			continue;
 		}
-		const next = signed<ReviewListRow>(author, 'review_list', {
+		const next = signed<ContactReviewListRow>(author, 'contact_review_list', {
 			...listFields(row),
 			password_b64: await sealReviewKey(newKey, opened.reviewKey),
 			owner_timestamp: Math.max(ownerTimestamp, Number(row.owner_timestamp) + 1),
 		});
 		out.rows.push(next);
-		out.mutations.push(rowMutation('review_list', next, 'update'));
+		out.mutations.push(rowMutation('contact_review_list', next, 'update'));
 	}
 	return out;
 };
@@ -445,6 +437,7 @@ export interface OpenedReview {
 	rating: number;
 	text: string;
 	place: ReviewPlace | null;
+	/** Always true: only contact reviews (`contact_review`) are read. */
 	contactsOnly: boolean;
 	/** The tip's owner_timestamp, seconds: the last edit, or the creation. */
 	ownerTimestamp: number;
@@ -502,18 +495,18 @@ export const openContactReviews = async ({
 	const keys = new Map<string, { reviewKey: Uint8Array; originHash: string }>();
 	for (const row of listRows) {
 		if (row.user_hash !== author) {
-			reject('review_list', row, 'wrong_author');
+			reject('contact_review_list', row, 'wrong_author');
 			continue;
 		}
-		const verdict = verifyRow('review_list', row, signPkey);
+		const verdict = verifyRow('contact_review_list', row, signPkey);
 		if (verdict.status !== 'ok') {
-			reject('review_list', row, verdict.reason);
+			reject('contact_review_list', row, verdict.reason);
 			continue;
 		}
 		if (wireBool(row.deleted_flag)) continue;
 		const opened = await openWithAny(listKeys, row.password_b64);
 		if (!opened) {
-			reject('review_list', row, 'undecryptable');
+			reject('contact_review_list', row, 'undecryptable');
 			continue;
 		}
 		keys.set(String(row.review_hash), { reviewKey: opened.reviewKey, originHash: String(row.origin_hash) });
@@ -524,16 +517,16 @@ export const openContactReviews = async ({
 		const listed = keys.get(String(row.review_hash));
 		if (!listed) continue;
 		if (row.author_hash !== author) {
-			reject('review', row, 'wrong_author');
+			reject('contact_review', row, 'wrong_author');
 			continue;
 		}
 		if (row.origin_hash !== listed.originHash) {
-			reject('review', row, 'wrong_origin');
+			reject('contact_review', row, 'wrong_origin');
 			continue;
 		}
-		const verdict = verifyRow('review', row, signPkey);
+		const verdict = verifyRow('contact_review', row, signPkey);
 		if (verdict.status !== 'ok') {
-			reject('review', row, verdict.reason);
+			reject('contact_review', row, verdict.reason);
 			continue;
 		}
 		const tip = tips.get(String(row.review_hash));
@@ -553,7 +546,7 @@ export const openContactReviews = async ({
 	live.forEach(([reviewHash, row], i) => {
 		const content = contents[i];
 		if (typeof content === 'string') {
-			reject('review', row, content);
+			reject('contact_review', row, content);
 			return;
 		}
 		reviews.push({
@@ -561,7 +554,7 @@ export const openContactReviews = async ({
 			originHash: String(row.origin_hash),
 			authorHash: author,
 			...content,
-			contactsOnly: wireBool(row.contacts_only_flag),
+			contactsOnly: true,
 			ownerTimestamp: Number(row.owner_timestamp),
 			edited: row.parent_sign_hash !== null && row.parent_sign_hash !== undefined,
 			signHash: String(row.sign_hash),
@@ -774,12 +767,12 @@ const tryIngest = async (ctx: ReviewContext, mutations: RowMutation[], opts?: In
 };
 
 const whereOf = (relation: Relation, row: Record<string, unknown>) =>
-	relation === 'review'
+	relation === 'contact_review'
 		? `review_hash = ${quoted(String(row.review_hash))}`
 		: `user_hash = ${quoted(String(row.user_hash))} AND review_hash = ${quoted(String(row.review_hash))}`;
 
 const sameKey = (relation: Relation, a: Record<string, unknown>, b: Record<string, unknown>) =>
-	a.review_hash === b.review_hash && (relation === 'review' || a.user_hash === b.user_hash);
+	a.review_hash === b.review_hash && (relation === 'contact_review' || a.user_hash === b.user_hash);
 
 /**
  * One signed row written. A repeat of a write that was committed after all
@@ -795,14 +788,14 @@ const sameKey = (relation: Relation, a: Record<string, unknown>, b: Record<strin
 const writeRow = async (
 	ctx: ReviewContext,
 	relation: Relation,
-	row: ReviewRow | ReviewListRow,
+	row: ContactReviewRow | ContactReviewListRow,
 	type: 'insert' | 'update',
 	opts?: IngestOptions,
 ): Promise<{ kind: 'written' } | Exclude<Ingested, { kind: 'written' }>> => {
 	const outcome = await tryIngest(ctx, [rowMutation(relation, row, type)], opts);
 	if (outcome.kind === 'written') return { kind: 'written' };
 	if (outcome.kind === 'unknown') return outcome;
-	const reviewInsert = relation === 'review' && type === 'insert';
+	const reviewInsert = relation === 'contact_review' && type === 'insert';
 	if (!reviewInsert && outcome.rejection.kind !== 'exists' && outcome.rejection.kind !== 'stale_timestamp') return outcome;
 	const stored = await readRows(ctx, relation, whereOf(relation, row));
 	// review_hash is the author's random id: a review under it by this author is our insert, edited since or not.
@@ -815,7 +808,7 @@ const writeRow = async (
 export type ReviewStep = 'key' | 'review' | 'list';
 
 export type PublishReview =
-	| { kind: 'published'; review: ReviewRow; list: ReviewListRow }
+	| { kind: 'published'; review: ContactReviewRow; list: ContactReviewListRow }
 	/** Resend the same rows (`built`) to finish: a repeat of what was committed counts as written. */
 	| { kind: 'incomplete'; completed: ReviewStep[]; failed: ReviewStep; reason: ReviewFailure };
 
@@ -839,9 +832,9 @@ export const publishContactsReview = async (
 	if (built.review.author_hash !== ctx.identity.userHash || built.list.user_hash !== ctx.identity.userHash) {
 		throw new TypeError('reviews: the review belongs to another identity than the context');
 	}
-	const review = await writeRow(ctx, 'review', built.review, 'insert', { nonce });
+	const review = await writeRow(ctx, 'contact_review', built.review, 'insert', { nonce });
 	if (review.kind !== 'written') return { kind: 'incomplete', completed: [], failed: 'review', reason: failureOf(review) };
-	const list = await writeRow(ctx, 'review_list', built.list, 'insert');
+	const list = await writeRow(ctx, 'contact_review_list', built.list, 'insert');
 	if (list.kind !== 'written') return { kind: 'incomplete', completed: ['review'], failed: 'list', reason: failureOf(list) };
 	return { kind: 'published', review: built.review, list: built.list };
 };
@@ -881,17 +874,17 @@ export type OwnRows<T> = { kind: 'rows'; rows: T[]; unverified: Record<string, u
  * else all of them. Rows that are not the identity's or do not verify are
  * counted out in `unverified`.
  */
-export const readOwnRows = async <T extends ReviewRow | ReviewListRow>(ctx: ReviewContext, relation: Relation, reviewHash?: string): Promise<OwnRows<T>> => {
+export const readOwnRows = async <T extends ContactReviewRow | ContactReviewListRow>(ctx: ReviewContext, relation: Relation, reviewHash?: string): Promise<OwnRows<T>> => {
 	const me = ctx.identity.userHash;
 	const where = reviewHash
 		? whereOf(relation, { review_hash: reviewHash, user_hash: me })
-		: `${relation === 'review' ? 'author_hash' : 'user_hash'} = ${quoted(me)}`;
+		: `${relation === 'contact_review' ? 'author_hash' : 'user_hash'} = ${quoted(me)}`;
 	const res = await readRows(ctx, relation, where);
 	if (res.kind === 'unavailable') return res;
 	const out: OwnRows<T> = { kind: 'rows', rows: [], unverified: [] };
 	for (const row of res.rows) {
 		// Rows outside the asked key are ignored. A review is keyed by its hash alone: another author's is counted out as unverified.
-		if ((reviewHash !== undefined && row.review_hash !== reviewHash) || (relation === 'review_list' && row.user_hash !== me)) continue;
+		if ((reviewHash !== undefined && row.review_hash !== reviewHash) || (relation === 'contact_review_list' && row.user_hash !== me)) continue;
 		if (ownerOf(relation, row) === me && verifyRow(relation, row, ctx.identity.signPkey).status === 'ok') {
 			out.rows.push({ ...row, deleted_flag: wireBool(row.deleted_flag), owner_timestamp: Number(row.owner_timestamp) } as T);
 		} else {
@@ -904,7 +897,7 @@ export const readOwnRows = async <T extends ReviewRow | ReviewListRow>(ctx: Revi
 type OwnRead<T> = { kind: 'found'; row: T } | { kind: 'absent' } | { kind: 'unverified'; row: Record<string, unknown> } | { kind: 'unavailable'; error: unknown };
 
 /** The identity's row of one review (readOwnRows with a review hash; the key admits one row). */
-const readOwn = async <T extends ReviewRow | ReviewListRow>(ctx: ReviewContext, relation: Relation, reviewHash: string): Promise<OwnRead<T>> => {
+const readOwn = async <T extends ContactReviewRow | ContactReviewListRow>(ctx: ReviewContext, relation: Relation, reviewHash: string): Promise<OwnRead<T>> => {
 	const res = await readOwnRows<T>(ctx, relation, reviewHash);
 	if (res.kind === 'unavailable') return res;
 	if (res.rows[0]) return { kind: 'found', row: res.rows[0] };
@@ -912,20 +905,20 @@ const readOwn = async <T extends ReviewRow | ReviewListRow>(ctx: ReviewContext, 
 };
 
 export type ReviewWrite =
-	| { kind: 'written'; review: ReviewRow }
+	| { kind: 'written'; review: ContactReviewRow }
 	| { kind: 'rejected'; rejection: WriteRejection }
 	| { kind: 'unknown'; detail?: unknown }
 	| { kind: 'absent' | 'unavailable' | 'unverified' | 'undecryptable' | 'deleted' | 'no_list_key'; detail?: unknown };
 
 const assertReviewHash = (reviewHash: string) => {
-	if (!REVIEW_HASH.test(reviewHash)) throw new TypeError('review: review_hash must be rv_ + 128 hex');
+	if (!REVIEW_HASH.test(reviewHash)) throw new TypeError('review: review_hash must be crv_ + 128 hex');
 };
 
 /**
  * A revision built on a tip that is no longer the tip. The service checks the
  * timestamp first (`timestamp not newer`), then the chain: another device's
  * edit at an older timestamp than ours fails on parent_sign_hash
- * (chat Review.Validation, check_review_update_versioning).
+ * (chat ContactReview.Validation, validate_parent_is_current).
  */
 const isStaleBase = (rejection: WriteRejection) =>
 	rejection.kind === 'stale_timestamp' || (rejection.kind === 'validation' && 'parent_sign_hash' in rejection.details);
@@ -941,7 +934,7 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 	buildReviewContent(change);
 	const loaded = await loadReviewListKey(ctx.storage);
 	if (loaded.kind !== 'found') return { kind: 'no_list_key', detail: loaded };
-	const [list, tip] = await Promise.all([readOwn<ReviewListRow>(ctx, 'review_list', reviewHash), readOwn<ReviewRow>(ctx, 'review', reviewHash)]);
+	const [list, tip] = await Promise.all([readOwn<ContactReviewListRow>(ctx, 'contact_review_list', reviewHash), readOwn<ContactReviewRow>(ctx, 'contact_review', reviewHash)]);
 	if (list.kind !== 'found') return { kind: list.kind, detail: list };
 	const opened = await openWithAny(loaded.keys.previous ? [loaded.keys.key, loaded.keys.previous] : [loaded.keys.key], list.row.password_b64);
 	if (!opened) return { kind: 'undecryptable' };
@@ -954,16 +947,16 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 			...change,
 			ownerTimestamp: Math.max(nowOf(ctx), current.row.owner_timestamp + 1),
 		});
-		const outcome = await tryIngest(ctx, [rowMutation('review', review, 'update')]);
+		const outcome = await tryIngest(ctx, [rowMutation('contact_review', review, 'update')]);
 		if (outcome.kind === 'unknown') return { kind: 'unknown', detail: outcome.error };
 		if (outcome.kind === 'written') return { kind: 'written', review };
 		if (!isStaleBase(outcome.rejection) || attempt >= (ctx.maxAttempts ?? 3)) return { kind: 'rejected', rejection: outcome.rejection };
-		current = await readOwn<ReviewRow>(ctx, 'review', reviewHash);
+		current = await readOwn<ContactReviewRow>(ctx, 'contact_review', reviewHash);
 	}
 };
 
 export type DeleteReview =
-	| { kind: 'deleted'; review: ReviewRow | null; list: ReviewListRow | null }
+	| { kind: 'deleted'; review: ContactReviewRow | null; list: ContactReviewListRow | null }
 	| { kind: 'incomplete'; completed: Array<'review' | 'list'>; failed: 'review' | 'list'; reason: ReviewFailure };
 
 /**
@@ -974,7 +967,7 @@ export type DeleteReview =
 export const deleteReview = async (ctx: ReviewContext, reviewHash: string): Promise<DeleteReview> => {
 	assertContext(ctx);
 	assertReviewHash(reviewHash);
-	const [current, list] = await Promise.all([readOwn<ReviewRow>(ctx, 'review', reviewHash), readOwn<ReviewListRow>(ctx, 'review_list', reviewHash)]);
+	const [current, list] = await Promise.all([readOwn<ContactReviewRow>(ctx, 'contact_review', reviewHash), readOwn<ContactReviewListRow>(ctx, 'contact_review_list', reviewHash)]);
 	if (current.kind !== 'found') return { kind: 'incomplete', completed: [], failed: 'review', reason: { kind: current.kind, detail: current } };
 	if (list.kind === 'unavailable' || list.kind === 'unverified') {
 		return { kind: 'incomplete', completed: [], failed: 'list', reason: { kind: list.kind, detail: list } };
@@ -984,12 +977,12 @@ export const deleteReview = async (ctx: ReviewContext, reviewHash: string): Prom
 	const built = buildReviewDeletion(ctx.identity, { review: current.row, list: listRow }, ownerTimestamp);
 	const completed: Array<'review' | 'list'> = [];
 	if (built.review) {
-		const outcome = await writeRow(ctx, 'review', built.review, 'update');
+		const outcome = await writeRow(ctx, 'contact_review', built.review, 'update');
 		if (outcome.kind !== 'written') return { kind: 'incomplete', completed, failed: 'review', reason: failureOf(outcome) };
 		completed.push('review');
 	}
 	if (built.list) {
-		const outcome = await writeRow(ctx, 'review_list', built.list, 'update');
+		const outcome = await writeRow(ctx, 'contact_review_list', built.list, 'update');
 		if (outcome.kind !== 'written') return { kind: 'incomplete', completed, failed: 'list', reason: failureOf(outcome) };
 	}
 	return { kind: 'deleted', review: built.review, list: built.list };
@@ -1045,7 +1038,7 @@ export const sendReviewListKey = async (
 export type RotateStep = 'key' | 'rows' | 'settle';
 
 export type RotateListKey =
-	| { kind: 'rotated'; key: Uint8Array; rows: ReviewListRow[]; skipped: ListKeyRotation['skipped']; delivery: KeyDelivery }
+	| { kind: 'rotated'; key: Uint8Array; rows: ContactReviewListRow[]; skipped: ListKeyRotation['skipped']; delivery: KeyDelivery }
 	/** Call again to finish: an unfinished rotation is resumed with its key, which nobody has been sent yet. */
 	| { kind: 'incomplete'; completed: RotateStep[]; failed: RotateStep; reason: ReviewFailure };
 
@@ -1088,13 +1081,13 @@ export const rotateReviewListKey = async (ctx: ReviewContext, accountHashes: Ite
 	// one lands under the old key after our read, and clearing the previous key
 	// then would leave it unreadable to the new key's holders.
 	const maxAttempts = ctx.maxAttempts ?? 3;
-	const rows: ReviewListRow[] = [];
+	const rows: ContactReviewListRow[] = [];
 	let skipped: ListKeyRotation['skipped'];
 	for (let pass = 1; ; pass++) {
 		// Unverified rows go to the builder too, which reports them in `skipped`.
-		const own = await readRows(ctx, 'review_list', `user_hash = ${quoted(ctx.identity.userHash)}`);
+		const own = await readRows(ctx, 'contact_review_list', `user_hash = ${quoted(ctx.identity.userHash)}`);
 		if (own.kind === 'unavailable') return incomplete(['key'], 'rows', { kind: 'unavailable', detail: own.error });
-		const rotation = await buildListKeyRotation(ctx.identity, own.rows as ReviewListRow[], oldKeys, newKey, nowOf(ctx));
+		const rotation = await buildListKeyRotation(ctx.identity, own.rows as ContactReviewListRow[], oldKeys, newKey, nowOf(ctx));
 		skipped = rotation.skipped;
 		if (!rotation.mutations.length) break;
 		// Rows keep arriving under the old key: the previous key stays, and a later call finishes.
@@ -1180,9 +1173,11 @@ export type ContactReviewsRead =
 	| { kind: 'unavailable'; error: unknown };
 
 /**
- * A contact's reviews: `review_list where user_hash = <contact>`, then the
- * reviews of each origin the list names (`review where origin_hash = ...`, a
- * shape every reader of that origin shares), opened with the list key. Pass
+ * A contact's contact reviews: `contact_review_list where user_hash =
+ * <contact>`, then the contact reviews of each origin the list names
+ * (`contact_review where origin_hash = ...`, a shape every reader of that
+ * origin shares), opened with the list key. Public reviews (`review`,
+ * `review_list`) are not read, even when the same list key opens them. Pass
  * the `card` readReviewListKey returned to skip reading it again.
  */
 export const readContactReviews = async (
@@ -1197,7 +1192,7 @@ export const readContactReviews = async (
 	// before a failed list read, as if they had been read one by one.
 	const [author, list] = await Promise.all([
 		card ? ({ kind: 'found', card } as const) : cardOrFailure(ctx, contactHash),
-		readRows(ctx, 'review_list', `user_hash = ${quoted(contactHash)}`),
+		readRows(ctx, 'contact_review_list', `user_hash = ${quoted(contactHash)}`),
 	]);
 	if (author.kind !== 'found') return author;
 	const authorCard = author.card;
@@ -1207,7 +1202,7 @@ export const readContactReviews = async (
 		// The origin goes into a where clause: only a well-formed hash does.
 		if (row.user_hash === contactHash && !wireBool(row.deleted_flag) && typeof row.origin_hash === 'string' && isUserHash(row.origin_hash)) origins.add(row.origin_hash);
 	}
-	const reads = await Promise.all([...origins].map((origin) => readRows(ctx, 'review', `origin_hash = ${quoted(origin)}`)));
+	const reads = await Promise.all([...origins].map((origin) => readRows(ctx, 'contact_review', `origin_hash = ${quoted(origin)}`)));
 	const reviewRows: Record<string, unknown>[] = [];
 	for (const res of reads) {
 		if (res.kind === 'unavailable') return res;

@@ -76,8 +76,8 @@ describe('generated schema tables', () => {
 			dialog_messages: 'dms_',
 			dialog_messages_versions: 'dms_',
 			origins: 'ors_',
-			review: 'rvs_',
-			review_list: 'rvls_',
+			contact_review: 'crvs_',
+			contact_review_list: 'crvls_',
 		});
 	});
 });

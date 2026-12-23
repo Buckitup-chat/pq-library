@@ -10,7 +10,9 @@ dist-tag.
 
 - `reviews`: contacts-only reviews: write, edit, delete, the review list
   key in User Storage, its delivery and rotation, reading a contact's
-  reviews. See [Reviews](docs/reviews.md). An optional `cards` card cache in
+  reviews. A contact review is a `contact_review` row (`crv_` hash) with its
+  `contact_review_list` row; public reviews are not read. See
+  [Reviews](docs/reviews.md). An optional `cards` card cache in
   the context. In a venue with `review_access = invite_only`,
   `writeContactsReview` and `publishContactsReview` take `{ nonce }`, the
   nonce of a review write token bound to the author, and send it with the
@@ -26,8 +28,9 @@ dist-tag.
   which refuses a nonce at the type level.
 - `origins`: `ensureOriginSetting` (a default that keeps an explicit value or removal), `readOriginSetting`.
 - `content`: the `review_list_key` message part.
-- `rows` and `schema`: the `review` and `review_list` relations;
-  `schema`: `SIGNED_WHEN_TRUE` columns (`Integrity.drop_unless_true`).
+- `rows` and `schema`: the `contact_review` and `contact_review_list`
+  relations (sign hashes `crvs_`, `crvls_`), as chat PR #1059 merged them;
+  `ContactReviewRow` and `ContactReviewListRow` in `types`.
 ### Fixed
 
 - `messaging`: `send` remembers the dialog key it saw or wrote for a pair

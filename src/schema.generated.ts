@@ -116,24 +116,20 @@ export const SIGNABLE: Record<string, SignableSchema> = {
 		deleted_flag: 'bool',
 		owner_timestamp: 'int',
 	},
-	review: {
+	contact_review: {
 		review_hash: 'text',
 		origin_hash: 'text',
 		author_hash: 'text',
 		content_b64: 'binary',
-		contacts_only_flag: 'bool',
 		deleted_flag: 'bool',
 		parent_sign_hash: 'text',
 		owner_timestamp: 'int',
 	},
-	review_list: {
+	contact_review_list: {
 		user_hash: 'text',
 		review_hash: 'text',
 		origin_hash: 'text',
 		password_b64: 'binary',
-		review_password_sign_hash: 'text',
-		post_right_sign_hash: 'text',
-		revoke_right_sign_hash: 'text',
 		deleted_flag: 'bool',
 		owner_timestamp: 'int',
 	},
@@ -145,16 +141,11 @@ export const ENUM_VALUES: Record<string, Record<string, readonly string[]>> = {
 	},
 };
 
-/** Boolean columns signed only when true: false or absent, the payload leaves them out. */
-export const SIGNED_WHEN_TRUE: Record<string, readonly string[]> = {
-	review: ['contacts_only_flag'],
-};
-
 export const SIGN_HASH_PREFIX: Record<string, string> = {
 	user_storage: 'uss_',
 	dialog_messages: 'dms_',
 	dialog_messages_versions: 'dms_',
 	origins: 'ors_',
-	review: 'rvs_',
-	review_list: 'rvls_',
+	contact_review: 'crvs_',
+	contact_review_list: 'crvls_',
 };
