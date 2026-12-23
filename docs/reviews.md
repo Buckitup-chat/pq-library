@@ -86,12 +86,14 @@ carries the author as `uploaderHash`, the uploader whose manifest to accept.
   author as uploader.
 - A photo an edit or a deletion leaves out stays on the server; the review no
   longer names it.
-- Photos and edits: `editReview` with `photos` left out keeps the tip's
-  photos, `[]` removes them; a place left out is removed, as before. Only the
-  photos this build reads are kept: an `image` element it skips (a newer
-  layout, say) is gone after the edit. A tip that opens but is not a review
-  keeps no photos and the edit goes through; one that does not open under the
-  review key is `undecryptable` unless `photos` is given.
+- Photos and edits: `editReview` with `photos` left out opens the tip and
+  keeps its photos, `[]` removes them; a place left out is removed, as
+  before. Only the photos this build reads are kept: an `image` element it
+  skips (a newer layout, say) is gone after the edit. A tip that opens but is
+  not a review it reads (a rating or text of a newer build) keeps those photos
+  too, and the edit goes through; content that is not a JSON array keeps none.
+  A tip that does not open under the review key is `undecryptable` unless
+  `photos` is given.
   `writeContactsReview`, `buildContactsReview` and `buildReviewEdit` write
   no photos when they are left out.
 - An editor from before photos (1.8.0) rebuilds the content from rating, text
@@ -118,7 +120,7 @@ The reading calls (`readReviewListKey`, `readContactReviews`) need only
 
 | Call | Writes |
 | --- | --- |
-| `writeContactsReview(ctx, { originHash, rating, text, place?, photos? }, { nonce? })` | the content is checked first (`TypeError`), then the list key when the author has none (`listKeyCreated`), then the review and its list row; photos left out are none |
+| `writeContactsReview(ctx, { originHash, rating, text, place?, photos? }, { nonce? })` | the whole input is checked first, origin, timestamp (`now`) and content (`TypeError`), then the list key when the author has none (`listKeyCreated`), then the review and its list row; photos left out are none |
 | `editReview(ctx, reviewHash, { rating, text, place?, photos? })` | a new revision under the same review key: the content it is given, except that `photos` left out keeps the tip's photos (read again on a retry; see [Photos](#photos)) and `[]` removes them; a place left out is removed, unchanged; `parent_sign_hash` = the tip's `sign_hash`, a newer `owner_timestamp`; a stale base (refused as `timestamp not newer`, or on `parent_sign_hash` when another device's edit has an older timestamp than ours) is re-read and retried |
 | `deleteReview(ctx, reviewHash)` | the review with `deleted_flag`, then the list row with `deleted_flag`; calling it again finishes an incomplete deletion |
 

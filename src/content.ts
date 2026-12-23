@@ -704,9 +704,9 @@ const isPositive = (v: unknown): v is number => typeof v === 'number' && Number.
 /**
  * An out-of-band image whose fields hold what a download needs and what a
  * layout draws: a file id, a 32-byte key, an integer size, positive aspects,
- * string name, MIME type and ThumbHash, a tail (`rest`) that is an array if
- * any. Stricter than the message decoder,
- * which coerces; for content that refuses a malformed photo outright.
+ * string name, MIME type and ThumbHash, and a tail (`rest`) that is absent,
+ * null or an array of JSON values. Stricter than the message decoder, which
+ * coerces; for content that refuses a malformed photo outright.
  */
 export const isImageFileRef = (part: unknown): part is ImagePart => {
 	if (part === null || typeof part !== 'object') return false;
@@ -718,8 +718,13 @@ export const isImageFileRef = (part: unknown): part is ImagePart => {
 		&& typeof p.name === 'string' && typeof p.mimeType === 'string' && typeof p.thumbHashB64 === 'string'
 		&& Number.isFinite(p.createdAt)
 		&& isPositive(p.widthAspect) && isPositive(p.heightAspect)
-		&& (p.rest === undefined || Array.isArray(p.rest));
+		&& (p.rest === undefined || p.rest === null || (Array.isArray(p.rest) && p.rest.every(isJsonValue)));
 };
+
+/** What JSON.stringify writes as it is: finite numbers, strings, booleans, null, and arrays and plain objects of them. */
+const isJsonValue = (v: unknown): boolean =>
+	v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
+	|| (Array.isArray(v) ? v.every(isJsonValue) : typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype && Object.values(v as object).every(isJsonValue));
 
 /**
  * One `{"image": […]}` element as isImageFileRef admits it, checked as it is

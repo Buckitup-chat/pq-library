@@ -143,8 +143,25 @@ export const parseReviewContent = (json: string): ReviewContent => {
 	if (typeof text !== 'string') throw new ReviewContentError('review text must be a string');
 	const wire = extension && typeof extension === 'object' && !Array.isArray(extension) ? (extension as { place?: unknown }).place : null;
 	const place = isPlaceTuple(wire) ? { googlePlaceId: wire[0], appPlaceId: wire[1], name: wire[2], address: wire[3] } : null;
-	const photos = value.slice(3).map(imagePartFromWire).filter((photo) => photo !== null);
-	return { rating, text, place, photos };
+	return { rating, text, place, photos: photosOf(value) };
+};
+
+/** The photos of a content array: the image elements from the fourth on that imagePartFromWire admits. */
+const photosOf = (value: unknown[]): ReviewPhoto[] => value.slice(3).map(imagePartFromWire).filter((photo) => photo !== null);
+
+/**
+ * The photos an edit keeps of content that opened: those this build reads,
+ * from a review it cannot read too (a rating or text of a newer build); none
+ * when the content is not a JSON array.
+ */
+const keptPhotos = (json: string): ReviewPhoto[] => {
+	let value: unknown;
+	try {
+		value = JSON.parse(json);
+	} catch {
+		return [];
+	}
+	return Array.isArray(value) ? photosOf(value) : [];
 };
 
 // --- Keys and sealing ---
@@ -284,10 +301,16 @@ export interface BuiltReview {
  * the author: a fresh review key and review_hash, the content sealed under
  * the key, the key sealed under the review list key, no moderation proofs.
  */
-export const buildContactsReview = async (author: IdentityHandle, listKey: Uint8Array, input: ContactsReviewInput): Promise<BuiltReview> => {
-	assertKey(listKey, 'the review list key');
+/** What buildContactsReview refuses of its input, without building anything. Throws TypeError. */
+const assertContactsReviewInput = (input: ContactsReviewInput): void => {
 	assertTimestamp(input.ownerTimestamp);
 	if (!isUserHash(input.originHash)) throw new TypeError('review: origin_hash must be u_ + 128 hex');
+	assertReviewContentInput(input);
+};
+
+export const buildContactsReview = async (author: IdentityHandle, listKey: Uint8Array, input: ContactsReviewInput): Promise<BuiltReview> => {
+	assertKey(listKey, 'the review list key');
+	assertContactsReviewInput(input);
 	const json = buildReviewContent(input);
 	const reviewKey = randomBytes(KEY_BYTES);
 	const reviewHash = newReviewHash();
@@ -888,7 +911,8 @@ export type WriteContactsReview =
  * too: the key is stored even when the review is not), send the new key to
  * the author's contacts (sendReviewListKey). An incomplete write carries the
  * built rows to resend. `nonce` goes with the review insert (publishContactsReview).
- * Photos left out are none. The content is checked before the key is made.
+ * Photos left out are none. The whole input (origin, timestamp, content) is
+ * checked before the key is made.
  */
 export const writeContactsReview = async (
 	ctx: ReviewContext,
@@ -898,11 +922,12 @@ export const writeContactsReview = async (
 	assertContext(ctx);
 	if (opts.nonce !== undefined) assertWriteNonce(opts.nonce);
 	// Before the key: a first review refused here must not leave a stored key nobody is told to send.
-	assertReviewContentInput(input);
+	const review = { ...input, ownerTimestamp: nowOf(ctx) };
+	assertContactsReviewInput(review);
 	const key = await ensureReviewListKey(ctx.storage, () => nowOf(ctx));
 	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key, listKeyCreated: false };
 	const listKeyCreated = key.kind === 'created';
-	const built = await buildContactsReview(ctx.identity, key.keys.key, { ...input, ownerTimestamp: nowOf(ctx) });
+	const built = await buildContactsReview(ctx.identity, key.keys.key, review);
 	const published = await publishContactsReview(ctx, built, opts);
 	if (published.kind === 'published') return { ...published, listKeyCreated };
 	return { ...published, completed: ['key', ...published.completed], listKeyCreated, built };
@@ -968,8 +993,8 @@ const isStaleBase = (rejection: WriteRejection) =>
  * Edits the identity's review: reads the tip and the list row, opens the
  * review key with the stored review list key, writes the new revision. A
  * stale base (another device edited meanwhile) is re-read and retried.
- * Photos: left out keeps the tip's photos (those this build reads; none when
- * the tip opens but is not a review), `[]` removes them. Place: left out
+ * Photos: left out keeps the tip's photos (those this build reads, from a tip
+ * that opens but is not a review too), `[]` removes them. Place: left out
  * removes it. The rest of the content is the change as given. A tip that does
  * not open under the review key is `undecryptable` unless photos are given.
  */
@@ -988,15 +1013,14 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 	for (let attempt = 1; ; attempt++) {
 		if (current.kind !== 'found') return { kind: current.kind, detail: current };
 		if (current.row.deleted_flag) return { kind: 'deleted' };
-		// Photos left out are the tip's, read again with each tip. A tip that
-		// opens but is not a review has none to keep, and the edit mends it.
+		// Photos left out are the tip's, read again with each tip; a tip that
+		// opens but is not a review keeps the ones it has that this build reads.
 		let photos = change.photos;
 		if (photos === undefined) {
 			try {
-				photos = (await openReviewContent(opened.reviewKey, current.row.content_b64 ?? '')).photos;
+				photos = keptPhotos(new TextDecoder().decode(await openAesGcm(opened.reviewKey, toBytes(current.row.content_b64 ?? ''))));
 			} catch (error) {
-				if (!(error instanceof ReviewContentError)) return { kind: 'undecryptable', detail: error };
-				photos = [];
+				return { kind: 'undecryptable', detail: error };
 			}
 		}
 		const { review } = await buildReviewEdit(ctx.identity, current.row, opened.reviewKey, {

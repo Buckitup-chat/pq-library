@@ -478,8 +478,10 @@ describe('fileRefsOf: the files a part references', () => {
 });
 
 describe('content as a leaf module', () => {
-	it('imports nothing, so a codec user does not load the file crypto', () => {
-		expect(fs.readFileSync(new URL('../src/content.ts', import.meta.url), 'utf8')).not.toMatch(/^import /m);
+	it('imports and re-exports nothing, so a codec user does not load the file crypto', () => {
+		const source = fs.readFileSync(new URL('../src/content.ts', import.meta.url), 'utf8');
+		// No static import, no re-export from another module, no dynamic import.
+		expect(source).not.toMatch(/^\s*(import|export)\b[^;]*\bfrom\s*['"]|\bimport\s*\(/m);
 		expect([isFileId('f_' + 'a'.repeat(32)), isFileId('f_' + 'A'.repeat(32)), isFileId('f_ab')]).toEqual([true, false, false]);
 	});
 });

@@ -20,9 +20,18 @@ dist-tag.
   left out and removes them on `[]`; a place left out is removed, as before.
   An editor on 1.8.0 drops the photos on any edit: upgrade every device that
   edits. See [Reviews](docs/reviews.md#photos).
-- `content`: `isFileId` (a file id as the server admits it), `isImageFileRef` (an image part with a valid file id, key, size
-  and layout) and `imagePartFromWire` (one `{"image": [...]}` element held to
-  that, nothing coerced). Message decoding is unchanged.
+- `content`: `isFileId` (a file id as the server admits it),
+  `isImageFileRef` (an image part with a valid file id, key, size, layout and
+  a JSON tail) and `imagePartFromWire` (one `{"image": [...]}` element held
+  to that, nothing coerced). Message decoding is unchanged.
+
+### Changed
+
+- `reviews`: `editReview` with `photos` left out now opens the current
+  version and returns `undecryptable` when it does not open under the review
+  key; 1.8.0 wrote the edit anyway. Passing `photos` skips this.
+  `writeContactsReview` checks the whole input (origin, timestamp, content)
+  before it makes a list key.
 
 ## [1.8.0] - 2026-12-20
 

@@ -173,11 +173,15 @@ describe('review photos', () => {
 			photo(1, { createdAt: Number.NaN }),
 			photo(1, { rest: 'ab' as unknown as unknown[] }),
 			photo(1, { rest: 5 as unknown as unknown[] }),
+			photo(1, { rest: [BigInt(1)] }),
 			{ ...photo(1), kind: 'file' },
 			{ kind: 'inline_image', widthAspect: 1, heightAspect: 1, thumbHashB64: '', name: 'a', size: 1, mimeType: 'image/png', createdAt: 1, dataB64: 'AA==' },
 			null,
 		];
-		for (const b of bad) expect(() => buildReviewContent({ rating: 3, text: 'x', photos: [photo(2), b as ReviewPhoto] })).toThrow(TypeError);
+		for (const b of bad) expect(() => buildReviewContent({ rating: 3, text: 'x', photos: [photo(2), b as ReviewPhoto] })).toThrow(/a photo must be/);
+		// A null tail is none, as the message encoder takes it; a tail of JSON values is kept.
+		expect(parseReviewContent(buildReviewContent({ rating: 3, text: 'x', photos: [photo(2, { rest: null as unknown as unknown[] })] })).photos).toEqual([photo(2)]);
+		expect(parseReviewContent(buildReviewContent({ rating: 3, text: 'x', photos: [photo(2, { rest: [1, 'a', [true, null], { k: 2 }] })] })).photos).toEqual([photo(2, { rest: [1, 'a', [true, null], { k: 2 }] })]);
 
 		const good = photo(2);
 		const wire = [
@@ -363,15 +367,19 @@ describe('contacts-only reviews over the server', () => {
 		expect(server.requests.length).toBe(requests);
 	});
 
-	it('a first review with a bad photo is refused before the list key is made', async () => {
+	it('a first review with a bad photo, origin or clock is refused before the list key is made', async () => {
 		const { server, originHash, ctx } = await setup();
 		const requests = server.requests.length;
 		await expect(writeContactsReview(ctx, { originHash, rating: 5, text: 'x', photos: [photo(1, { fileId: 'f_x' })] })).rejects.toThrow(TypeError);
+		// A tail JSON cannot write would fail only at the build, after the key.
+		await expect(writeContactsReview(ctx, { originHash, rating: 5, text: 'x', photos: [photo(1, { rest: [BigInt(1)] })] })).rejects.toThrow(TypeError);
+		await expect(writeContactsReview(ctx, { originHash: 'u_bad', rating: 5, text: 'x' })).rejects.toThrow(TypeError);
+		await expect(writeContactsReview({ ...ctx, now: () => 0 }, { originHash, rating: 5, text: 'x' })).rejects.toThrow(TypeError);
 		expect(server.requests.length).toBe(requests);
 		expect((await loadReviewListKey(ctx.storage)).kind).toBe('absent');
 	});
 
-	it('an edit leaving photos out: a tip under another key is undecryptable unless photos are given; a tip that opens but is not a review is mended', async () => {
+	it('an edit leaving photos out: a tip under another key is undecryptable unless photos are given; a tip that opens keeps the photos this build reads', async () => {
 		const { server, originHash, author, ctx } = await setup();
 		const first = await written(ctx, { originHash, rating: 3, text: 'Fine', photos: [photo(1)] });
 		const loaded = await loadReviewListKey(ctx.storage);
@@ -384,12 +392,22 @@ describe('contacts-only reviews over the server', () => {
 		expect(await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again' })).toMatchObject({ kind: 'undecryptable' });
 		expect((await editReview(ctx, first.review.review_hash, { rating: 2, text: 'Again', photos: [photo(2)] })).kind).toBe('written');
 
-		// A revision whose content opens under the review key but is not a review.
-		const edit = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
-		const broken = author.signRow('review', { ...edit, content_b64: await sealReviewContent(reviewKey, '[9, "", "not a rating"]') });
-		expect((await server.transport.ingest([rowMutation('review', broken, 'update')], author.sign)).kind).toBe('written');
-		expect((await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Mended' })).kind).toBe('written');
-		expect((await contactReads(ctx, author.userHash, loaded.keys.key)).reviews).toMatchObject([{ rating: 4, text: 'Mended', photos: [] }]);
+		/** A revision of the tip whose content, sealed under the review key, is `content`, then an edit leaving photos out. */
+		const editOver = async (content: unknown[] | string) => {
+			const edit = (await buildReviewEdit(author, tip(), reviewKey, { rating: 1, text: 'x', ownerTimestamp: ctx.now!() })).review;
+			const row = author.signRow('review', { ...edit, content_b64: await sealReviewContent(reviewKey, typeof content === 'string' ? content : JSON.stringify(content)) });
+			expect((await server.transport.ingest([rowMutation('review', row, 'update')], author.sign)).kind).toBe('written');
+			expect((await editReview(ctx, first.review.review_hash, { rating: 4, text: 'Mended' })).kind).toBe('written');
+			return (await contactReads(ctx, author.userHash, loaded.keys.key)).reviews[0];
+		};
+		const fromAuthor = (p: ReviewPhoto) => ({ ...p, uploaderHash: author.userHash });
+		// Not a review (a rating of a newer build): mended, its photo kept.
+		expect(await editOver([9, '', 'not a rating', photoToWire(photo(3))])).toMatchObject({ rating: 4, text: 'Mended', photos: [fromAuthor(photo(3))] });
+		// An image element this build does not admit is gone after the edit.
+		expect((await editOver([3, '', 'ok', imageWith(photo(4), 0, 0), photoToWire(photo(5))])).photos).toEqual([fromAuthor(photo(5))]);
+		// Not JSON, or not an array: nothing to keep.
+		expect((await editOver('not json')).photos).toEqual([]);
+		expect((await editOver(JSON.stringify({ image: (photoToWire(photo(6)) as { image: unknown[] }).image }))).photos).toEqual([]);
 	});
 
 	it('a deleted review is hidden from the contact; the list row is marked deleted; deleting again writes nothing', async () => {
