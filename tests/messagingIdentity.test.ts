@@ -607,6 +607,29 @@ describe('prfVaultSource and the device list of accounts', () => {
 		}
 	});
 
+	it('reads no list for save()\'s keys, and a moved entry\'s lock record no more than an unmoved one\'s', async () => {
+		const store = await raw();
+		const reads = async (source: ReturnType<typeof prfVaultSource>) => {
+			const get = vi.spyOn(store, 'get');
+			await source.load();
+			const keys = get.mock.calls.map(([key]) => key);
+			get.mockRestore();
+			return keys;
+		};
+		const keysOnly = vaultSource();
+		await keysOnly.source.save(generateIdentityKeys());
+		expect(await reads(keysOnly.source)).not.toContain(deviceAccounts.DEVICE_ACCOUNTS_KEY);
+
+		const { source, storage, credentials } = vaultSource();
+		const hash = openIdentity(await source.create!()).userHash;
+		const { to } = await rotate(hash, credentials);
+		const lockReads = (keys: string[]) => keys.filter((k) => k === `pq-vault-lock-${to}`).length;
+		const moved = lockReads(await reads(source)); // follows the entry to its new vault
+		expect(JSON.parse(pointer(storage)!)).toEqual(accountPointer(hash, to));
+		expect(moved).toBeGreaterThan(0);
+		expect(moved).toBe(lockReads(await reads(source)));
+	});
+
 	it('opens its entry without vaultLock', async () => {
 		const { source } = vaultSource();
 		const hash = openIdentity(await source.create!()).userHash;
@@ -704,6 +727,16 @@ describe('prfVaultSource and the device list of accounts', () => {
 		await source.clear();
 		expect(await vault.prfLockOf(vaultId)).not.toBeNull();
 		expect(await listed()).toEqual([entry]);
+
+		// Shown only as the entry a failed restore replaced: kept the same.
+		await source.save(keys);
+		const shownOnly = (await vaultIdOf(storage))!;
+		const restored = { ...entry, vaultId: 'restored-into' };
+		await (await raw()).set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [restored]);
+		await (await raw()).set(record.leftover('restored-into'), { userHash: user_hash, replacedCard: { ...entry, vaultId: shownOnly } });
+		await source.clear();
+		expect(await vault.prfLockOf(shownOnly)).not.toBeNull();
+		await (await raw()).remove(record.leftover('restored-into'));
 	});
 
 	it('makes a new account beside its listed one', async () => {
@@ -767,6 +800,33 @@ describe('prfVaultSource and the device list of accounts', () => {
 		expect(await vault.prfLockOf(vaultId)).toBeNull();
 		expect(await listed()).toEqual([]);
 		expect(pointer(storage)).toBeNull();
+	});
+
+	it('deletes the vault it fell back to as well as the listed one', async () => {
+		const { source, storage, credentials } = vaultSource();
+		const hash = openIdentity(await source.create!({ name: 'Anna' })).userHash;
+		const own = (await vaultIdOf(storage))!;
+		const { to } = await rotate(hash, credentials, { keepOld: true });
+		const store = await raw();
+		const [entry] = (await listed()) as deviceAccounts.DeviceAccount[];
+		await store.set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [{ ...entry, vaultLock: 'legacy' }]); // not usable here
+		expect(await userHashOf(source.load())).toBe(hash); // from the remembered vault
+		expect(await vaultIdOf(storage)).toBe(own);
+		await source.clear({ deleteAccount: true });
+		expect(await vault.prfLockOf(to)).toBeNull();
+		expect(await vault.prfLockOf(own)).toBeNull();
+		expect(await owner(own)).toBeNull();
+		expect(await listed()).toEqual([]);
+
+		// A remembered vault whose owner record names another account stays.
+		const again = vaultSource({ credentials });
+		const next = openIdentity(await again.source.create!({ name: 'Bob' })).userHash;
+		const nextVault = (await vaultIdOf(again.storage))!;
+		await rotate(next, credentials, { keepOld: true });
+		await store.set(record.owner(nextVault), 'someone-else');
+		await again.source.clear({ deleteAccount: true });
+		expect(await vault.prfLockOf(nextVault)).not.toBeNull();
+		expect(await listed()).toEqual([]);
 	});
 
 	it('deletes an account whose vault is gone already: its entry and pointer go', async () => {
@@ -980,7 +1040,7 @@ describe('prfVaultSource and the device list of accounts', () => {
 		await store.remove(record.leftover(to));
 	});
 
-	it('lists an account the list does not have before clear(), save() or create() let go of it', async () => {
+	it('lists an account the list does not have before clear() lets go of it', async () => {
 		const failure = new Error('quota');
 		const store = await raw();
 		const set = store.set;
@@ -994,20 +1054,28 @@ describe('prfVaultSource and the device list of accounts', () => {
 			errors.length = 0;
 			return { ...made, hash, vaultId: (await vaultIdOf(made.storage))! };
 		};
-		const leaves = [
-			(s: ReturnType<typeof prfVaultSource>) => s.clear(),
-			(s: ReturnType<typeof prfVaultSource>) => s.save(generateIdentityKeys()),
-			(s: ReturnType<typeof prfVaultSource>) => s.create!({ name: 'Next' }),
-		];
-		for (const leave of leaves) {
-			await resetDeviceList();
+		{
 			const { source, authenticator, hash, vaultId } = await unlisted();
 			expect(await listed()).toBeNull();
 			const asked = prompts(authenticator);
-			await leave(source);
+			await source.clear();
 			expect(prompts(authenticator)).toBe(asked + 1);
-			expect((await deviceAccounts.readDeviceAccounts())[0]).toMatchObject({ user_hash: hash, vaultId });
+			expect(await deviceAccounts.readDeviceAccounts()).toMatchObject([{ user_hash: hash, vaultId }]);
 			expect(await owner(vaultId)).toBe(hash);
+		}
+		// save() and create() ask for no other passkey in the same gesture: the old vault stays, unlisted (a known limit).
+		const replaces = [
+			(s: ReturnType<typeof prfVaultSource>) => s.save(generateIdentityKeys()),
+			(s: ReturnType<typeof prfVaultSource>) => s.create!({ name: 'Next' }),
+		];
+		for (const replace of replaces) {
+			await resetDeviceList();
+			const { source, authenticator, hash, vaultId } = await unlisted();
+			const asked = prompts(authenticator);
+			await replace(source);
+			expect(prompts(authenticator)).toBe(asked);
+			expect(await vault.prfLockOf(vaultId)).not.toBeNull();
+			expect(await deviceAccounts.readDeviceAccounts()).not.toContainEqual(expect.objectContaining({ user_hash: hash }));
 		}
 		// Listed already, or listed once (an owner record), it is left as it is, without a prompt.
 		for (const change of ['no owner record', 'no entry'] as const) {
@@ -1022,6 +1090,20 @@ describe('prfVaultSource and the device list of accounts', () => {
 			expect(prompts(authenticator)).toBe(asked);
 			expect(await listed()).toEqual(list);
 		}
+		// Kept by id and shown only as the entry a failed restore replaced: shown all the same.
+		{
+			await resetDeviceList();
+			const { source, storage, authenticator, vaultId } = await unlisted();
+			await asIn170(storage, vaultId);
+			const card = cardKeyFields(generateIdentityKeys());
+			const replaced = { ...card, vaultId, vaultLock: 'prf' };
+			await store.set(deviceAccounts.DEVICE_ACCOUNTS_KEY, [{ ...replaced, vaultId: 'restored-into' }]);
+			await store.set(record.leftover('restored-into'), { userHash: card.user_hash, replacedCard: replaced });
+			const asked = prompts(authenticator);
+			await source.clear();
+			expect(prompts(authenticator)).toBe(asked);
+			await store.remove(record.leftover('restored-into'));
+		}
 		// Best effort: a refused prompt is reported, and clear() goes on.
 		await resetDeviceList();
 		const { source, storage, authenticator } = await unlisted();
@@ -1030,6 +1112,27 @@ describe('prfVaultSource and the device list of accounts', () => {
 		expect(errors).toEqual([expect.objectContaining({ name: 'NotAllowedError' })]);
 		expect(pointer(storage)).toBeNull();
 		expect(await listed()).toBeNull();
+	});
+
+	it('resolves create() when only reading the list back after listing fails', async () => {
+		const failure = new Error('read failed');
+		const store = await raw();
+		const { get, set } = store;
+		let written = false;
+		vi.spyOn(store, 'set').mockImplementation(async (key, value) => {
+			const done = await set(key, value);
+			if (key === deviceAccounts.DEVICE_ACCOUNTS_KEY) written = true;
+			return done;
+		});
+		vi.spyOn(store, 'get').mockImplementation((key) => (written && key === deviceAccounts.DEVICE_ACCOUNTS_KEY ? Promise.reject(failure) : get(key)));
+		const errors: unknown[] = [];
+		const { source, storage } = vaultSource({ onDeviceListError: (e) => errors.push(e) });
+		const hash = openIdentity(await source.create!({ name: 'Anna' })).userHash;
+		expect(errors).toEqual([failure]);
+		vi.restoreAllMocks();
+		const vaultId = (await vaultIdOf(storage))!;
+		expect(await listed()).toMatchObject([{ user_hash: hash, vaultId }]);
+		expect(JSON.parse(pointer(storage)!)).toEqual(accountPointer(hash, vaultId));
 	});
 
 	it('keeps the account when the list cannot be written, and lists it on the next load', async () => {

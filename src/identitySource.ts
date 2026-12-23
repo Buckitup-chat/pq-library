@@ -214,10 +214,11 @@ const pointerText = ({ vaultId, userHash, keysOnly }: Pointer): string =>
  *   load() fails with DeviceAccountUnavailableError (`reason`) and has()
  *   stays true: nothing is opened, made, listed or dropped in its place;
  *   clear() lets the source start over.
- * - Before clear() or save() / create() let go of a whole account the list
- *   does not have and never had (no owner record), they list it (one prompt
- *   to open its vault; best effort, failures to onDeviceListError), so
- *   BuckitUp's app still reaches it.
+ * - Before clear() lets go of a whole account the list does not have and
+ *   never had (no owner record), it lists it (one prompt to open its vault;
+ *   best effort, failures to onDeviceListError), so BuckitUp's app still
+ *   reaches it. save() and create() ask for no other passkey: such an
+ *   account (its listing failed, and no load() since) stays unlisted.
  *
  * Only save()'s keys-only vault is ever dropped, and only while the list has
  * no entry for it: by clear(), and when save() or create() replace it. Every
@@ -228,11 +229,12 @@ const pointerText = ({ vaultId, userHash, keysOnly }: Pointer): string =>
  * DeviceAccountsBusyError), a listed account loses its vault and entry only
  * when the vault's owner record names it, or there is none and the vault is
  * the source's own ('other_account' otherwise), and the call fails unless
- * the entry is gone after; an unlisted account loses the source's own vault
- * of it. A vault that is gone already leaves only the entry to remove. It
- * works on the stored entry: where a failed restore's mark shows the entry
- * it replaced (the one load() opens), the stored entry's vault is deleted,
- * not the replaced one.
+ * the entry is gone after; the vault the pointer remembers, when another,
+ * goes too (unless its owner record names another account). An unlisted
+ * account loses the source's own vault of it. A vault that is gone already
+ * leaves only the entry to remove. It works on the stored entry: where a
+ * failed restore's mark shows the entry it replaced (the one load() opens),
+ * the stored entry's vault is deleted, not the replaced one.
  *
  * has() reads only `storageKey`. load(), save(), create() and clear() need
  * libsodium (the `sodium` option or the global) like every vault call. A
@@ -279,14 +281,17 @@ export function prfVaultSource({
 		return vaultStorage();
 	};
 	/**
-	 * The entry for an account or a vault as BuckitUp's app shows it (the
-	 * restore marks of that entry only), from `list` when read already.
+	 * The entry for an account as BuckitUp's app shows it (the restore marks of
+	 * its stored entry only), from `list` when read already.
 	 */
-	const shown = async (store: RawStorage, match: (account: DeviceAccount) => boolean, list?: DeviceAccount[]) => {
-		const entry = (list ?? (await readDeviceAccounts(store))).find(match);
+	const shown = async (store: RawStorage, userHash: string, list?: DeviceAccount[]) => {
+		const entry = (list ?? (await readDeviceAccounts(store))).find((a) => a.user_hash === userHash);
 		const visible = entry && (await shownDeviceAccount(entry, store));
-		return visible && match(visible) ? visible : undefined;
+		return visible?.user_hash === userHash ? visible : undefined;
 	};
+	/** Whether BuckitUp's app shows a vault, as an entry's or as one a failed restore replaced. */
+	const shownVault = async (store: RawStorage, vaultId: string) =>
+		(await readDeviceAccounts(store, { visible: true })).some((a) => a.vaultId === vaultId);
 	/**
 	 * Adds the entry of a whole account in the source's vault, under the list's
 	 * lock (bounded wait), and follows the account's entry as shown (the list
@@ -297,13 +302,11 @@ export function prfVaultSource({
 		const userHash = userHashOf(keys.signPkey);
 		try {
 			await withDeviceAccountsLock(() => rememberDeviceAccount({ keys, vaultId: own.vaultId, vaultLock: 'prf', name, rename: false }, undefined, { locking: 'held' }));
+			const entry = await shown(await records(), userHash);
+			if (entry) await follow(own, entry);
 		} catch (e) {
 			report(e);
-			return;
 		}
-		const store = await records();
-		const entry = await shown(store, (a) => a.user_hash === userHash);
-		if (entry) await follow(own, entry);
 	};
 	const dropVault = async (vaultId: string, handle?: PrfVault) => {
 		const lock = await prfLockOf(vaultId);
@@ -312,7 +315,7 @@ export function prfVaultSource({
 	};
 	/** save()'s vault goes, unless the list names it. */
 	const dropKeysOnly = async (vaultId: string) => {
-		if (!(await shown(await records(), (a) => a.vaultId === vaultId))) await dropVault(vaultId);
+		if (!(await shownVault(await records(), vaultId))) await dropVault(vaultId);
 	};
 	/** The passkey record of an account's vault, when this source can open it (without asking for the passkey). */
 	const lockFor = async ({ vaultId, vaultLock }: Pick<DeviceAccount, 'vaultId' | 'vaultLock'>): Promise<PrfLockRecord | DeviceAccountUnavailable> => {
@@ -322,13 +325,13 @@ export function prfVaultSource({
 		return lock.rpId === rpId ? lock : 'other_site';
 	};
 	/**
-	 * Points to a listed account's entry, when this source can open its vault;
-	 * otherwise it keeps the vault that opened. A failed write keeps the pointer
-	 * as it was, for the next load().
+	 * Points to a listed account's entry, when this source can open its vault
+	 * (`lock`: known to); otherwise it keeps the vault that opened. A failed
+	 * write keeps the pointer as it was, for the next load().
 	 */
-	const follow = async (own: Pointer, entry: DeviceAccount) => {
+	const follow = async (own: Pointer, entry: DeviceAccount, lock?: PrfLockRecord) => {
 		if (own.userHash === entry.user_hash && own.vaultId === entry.vaultId) return;
-		if (typeof (await lockFor(entry)) === 'string') return;
+		if (!lock && typeof (await lockFor(entry)) === 'string') return;
 		try { setPointer({ vaultId: entry.vaultId, userHash: entry.user_hash }); } catch { /* the next load() */ }
 	};
 	/** Opens a vault (one prompt); with `userHash`, its keys must be that account's. */
@@ -355,18 +358,19 @@ export function prfVaultSource({
 		return readKeys(vaultId, lock, userHash);
 	};
 	/**
-	 * Before the pointer goes (clear(), or save() / create() replacing it): a
-	 * whole account in its vault that the list does not have, and that was
-	 * never listed (no owner record), is listed, so BuckitUp's app still
-	 * reaches it. That opens the vault (one prompt). Best effort: a failure
-	 * goes to onDeviceListError.
+	 * Before clear() lets the pointer go: a whole account in its vault that the
+	 * list does not have, and that was never listed (no owner record), is
+	 * listed, so BuckitUp's app still reaches it. That opens the vault (one
+	 * prompt). Best effort: a failure goes to onDeviceListError.
 	 */
 	const keepReachable = async (own: Pointer) => {
 		if (own.keysOnly) return;
 		try {
 			const vaultRecords = await records();
-			const match = own.userHash ? (a: DeviceAccount) => a.user_hash === own.userHash : (a: DeviceAccount) => a.vaultId === own.vaultId;
-			const [entry, owner] = await Promise.all([shown(vaultRecords, match), vaultRecords.get(vaultOwnerKey(own.vaultId))]);
+			const [entry, owner] = await Promise.all([
+				own.userHash ? shown(vaultRecords, own.userHash) : shownVault(vaultRecords, own.vaultId),
+				vaultRecords.get(vaultOwnerKey(own.vaultId)),
+			]);
 			if (entry || owner != null) return;
 			const lock = await lockFor({ vaultId: own.vaultId });
 			if (typeof lock === 'string') return;
@@ -380,7 +384,6 @@ export function prfVaultSource({
 	const store = async (write: (vault: PrfVault) => Promise<void>, list?: { keys: CardKeySource; name: string }) => {
 		await requireSodium();
 		const previous = pointer();
-		if (previous) await keepReachable(previous);
 		const { vault } = await createPrfVault({ name: passkeyName, credentials, rpId }).catch((e: unknown) => {
 			// The passkey exists by now; it can never open a vault.
 			if (e instanceof PrfUnsupportedError) forgetUnusablePasskey(e.credentialId, rpId);
@@ -420,6 +423,14 @@ export function prfVaultSource({
 			if (!gone && !owned) throw new DeviceAccountUnavailableError('other_account', userHash);
 			if (!gone) await dropVault(vaultId);
 			await forgetDeviceAccount({ vaultId, userHash }, vaultRecords, { locking: 'held' });
+			// The vault the pointer remembers, when another (load() fell back to it): the account's keys go too.
+			if (kept !== vaultId) {
+				const keptOwner = await vaultRecords.get(vaultOwnerKey(kept));
+				if (keptOwner == null || keptOwner === userHash) {
+					await dropVault(kept);
+					await forgetDeviceAccount({ vaultId: kept, userHash }, vaultRecords, { locking: 'held' });
+				}
+			}
 			// Read back: forget's result says what it wrote, not what the storage kept.
 			if ((await readDeviceAccounts(vaultRecords)).some((a) => a.vaultId === vaultId && a.user_hash === userHash)) {
 				throw new Error('prfVaultSource: the account\'s entry is still on the device\'s list');
@@ -431,23 +442,23 @@ export function prfVaultSource({
 			const own = pointer();
 			if (!own) return null;
 			const vaultRecords = await records();
+			if (own.keysOnly) return (await openVault(own)).keys;
 			const list = await readDeviceAccounts(vaultRecords);
-			const listed = own.userHash && !own.keysOnly ? await shown(vaultRecords, (a) => a.user_hash === own.userHash, list) : undefined;
+			const listed = own.userHash ? await shown(vaultRecords, own.userHash, list) : undefined;
 			if (listed) {
 				const lock = await lockFor(listed);
 				if (typeof lock !== 'string') {
 					const { keys } = await readKeys(listed.vaultId, lock, listed.user_hash);
-					await follow(own, listed);
+					await follow(own, listed, lock);
 					return keys;
 				}
 				// Its vault cannot be opened here: the remembered one, when this source can open that.
 				if (typeof (await lockFor({ vaultId: own.vaultId })) === 'string') throw new DeviceAccountUnavailableError(lock, listed.user_hash);
 			}
 			const { keys, whole } = await openVault(own);
-			if (own.keysOnly) return keys;
 			const userHash = userHashOf(keys.signPkey);
 			const [entry, owner] = await Promise.all([
-				listed?.user_hash === userHash ? listed : shown(vaultRecords, (a) => a.user_hash === userHash, list),
+				listed?.user_hash === userHash ? listed : shown(vaultRecords, userHash, list),
 				vaultRecords.get(vaultOwnerKey(own.vaultId)),
 			]);
 			if (entry) await follow(own, entry);

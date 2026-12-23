@@ -365,7 +365,9 @@ the device's account from another frontend comes after that change.
 
 Known limits until then: the app can still drop entries from its stale copy
 (`prfVaultSource` then opens its remembered vault and does not list it
-again). And where a failed restore's mark shows the entry it replaced,
+again). `prfVaultSource.save()` or `create()` over a whole account whose
+listing failed, with no `load()` since, leave that vault unlisted on the
+device (only `clear()` lists it first). And where a failed restore's mark shows the entry it replaced,
 `prfVaultSource.load()` opens the replaced entry's vault, while
 `clear({ deleteAccount: true })` deletes the vault of the entry as stored
 (the restore's), not the replaced one.
@@ -778,10 +780,11 @@ const thread = client.openChat(venue!, guestHash);
   `no_vault`, `other_site` or `other_account` (the listed vault locked the
   older way, gone, another site's, or holding another account). Then
   `has()` stays true and nothing is opened, made, listed or dropped in its
-  place; `clear()` lets the source start over. Before `clear()`, `save()`
-  or `create()` let go of a whole account the list does not have and never
-  had (no owner record), they list it: one prompt to open its vault, best
-  effort (failures go to `onDeviceListError`). Only `save()`'s keys-only
+  place; `clear()` lets the source start over. Before `clear()` lets go of
+  a whole account the list does not have and never had (no owner record),
+  it lists it: one prompt to open its vault, best effort (failures go to
+  `onDeviceListError`); `save()` and `create()` do not (see the limits
+  under [Accounts on this device](#accounts-on-this-device)). Only `save()`'s keys-only
   vault is ever dropped, and only while the list has no entry for it: by
   `clear()`, and when `save()` or `create()` replace it. Every other vault
   stays: `clear()` forgets only the pointer, and `save` and `create` make
@@ -794,7 +797,9 @@ const thread = client.openChat(venue!, guestHash);
   the call fails unless the entry is gone after; an account the list does
   not have loses the source's own vault of it, unless that vault's owner
   record names another account. A vault that is gone already leaves only
-  the entry to remove. It works on the stored entry (see the limits under
+  the entry to remove. The vault the pointer remembers goes too when it is
+  another one (unless its owner record names another account). It works
+  on the stored entry (see the limits under
   [Accounts on this device](#accounts-on-this-device)). `has()` reads `storageKey` only; the other calls need
   libsodium like every vault call.
   `renameCard` changes the card only; `renameDeviceAccount` changes the name
