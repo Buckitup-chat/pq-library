@@ -59,6 +59,7 @@ export type {
 	ModerationMode,
 	ContactReviewRow,
 	ContactReviewListRow,
+	FileRow,
 } from './types.js';
 
 export type RowVerdict =
@@ -137,6 +138,11 @@ export const verifyRow = (
 	return { status: 'ok' };
 };
 
+// An update's `original`: the table's primary key (the service's writer refuses
+// an update without it) plus every column the service's ingest check reads
+// from `original` — the owner whose key proof it verifies and whose chain the
+// write gate checks. chat's File.Validation.file_allowed reads
+// original.uploader_hash, so a `files` update without it is 400 "Invalid operation".
 const MUTATION_KEYS: Record<string, readonly string[]> = {
 	user_cards: ['user_hash'],
 	user_storage: ['user_hash', 'uuid'],
@@ -145,7 +151,7 @@ const MUTATION_KEYS: Record<string, readonly string[]> = {
 	dialog_messages_versions: ['message_id', 'sign_hash'],
 	dialog_message_reactions: ['reaction_hash', 'reactor_hash', 'dialog_hash', 'message_id'],
 	dialog_message_receipts: ['receipt_hash', 'peer_hash', 'dialog_hash', 'message_id'],
-	files: ['file_id'],
+	files: ['file_id', 'uploader_hash'],
 	file_chunks: ['file_id', 'chunk_index'],
 	vouch_tokens: ['kind', 'issuer_hash', 'subject_hash'],
 	origins: ['origin_hash'],

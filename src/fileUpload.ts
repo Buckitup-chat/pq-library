@@ -14,8 +14,10 @@
 import { sha3_512 } from '@noble/hashes/sha3';
 import { abortableDelay } from './abortSignals.js';
 import { CHUNK_SIZE, chunkCountOf, chunkDataHash, encryptChunk } from './fileCrypto.js';
-import { rowMutation, signRow, verifyRow, type RowMutation } from './rows.js';
+import type { IdentityHandle } from './identity.js';
+import { rowMutation, signRow, verifyRow, wireBool, type RowMutation, type SignedRow } from './rows.js';
 import { fromBase64, toBase64, toBytes } from './signature.js';
+import type { FileRow } from './types.js';
 
 /** Another uploader holds this file_id on the device (pq_files §4): only a fresh pair can upload. */
 export class FileIdTakenError extends Error {
@@ -248,4 +250,62 @@ export const uploadFileChunks = async (opts: {
 		chunkCount: total,
 		manifest: rowMutation('files', signRow('files', manifestFields, signSkey)),
 	};
+};
+
+const wholeNumber = (field: string, value: unknown): number => {
+	const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+	if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) throw new TypeError(`files: ${field} must be a non-negative integer, got ${String(value)}`);
+	return n;
+};
+
+const rowOf = (current: Record<string, unknown> | RowMutation): Record<string, unknown> => {
+	if (!('syncMetadata' in current)) return current;
+	const mutation = current as RowMutation;
+	if (mutation.type === 'insert') return mutation.modified;
+	if (mutation.type === 'update') return mutation.changes;
+	return current;
+};
+
+/**
+ * Marks the uploader's file deleted: the stored `files` row re-signed with
+ * deleted_flag = true, chunk_sign_hashes emptied and a strictly newer
+ * owner_timestamp, as a `files` update whose `original` carries file_id and
+ * uploader_hash. `current` is the stored row as the shape serves it (integers
+ * may be strings, booleans 't'/'f') or the manifest `uploadFileChunks`
+ * returned. The service changes only deleted_flag, chunk_sign_hashes and
+ * owner_timestamp, verifies the signature over the whole row under the stored
+ * uploader's key, and wants the uploader's key proof: send the mutation with
+ * `transport.ingest([mutation], uploader.sign)`.
+ *
+ * `ownerTimestamp` defaults to the current Unix second, or to the row's
+ * owner_timestamp + 1 when that is not newer (a row written in milliseconds).
+ */
+export const buildFileDeletion = (
+	uploader: Pick<IdentityHandle, 'userHash' | 'signRow'>,
+	current: Record<string, unknown> | RowMutation,
+	opts: { ownerTimestamp?: number } = {},
+): { file: SignedRow<FileRow>; mutation: RowMutation } => {
+	const row = rowOf(current);
+	if (typeof row.file_id !== 'string' || !row.file_id) throw new TypeError('files: the row has no file_id');
+	if (row.uploader_hash !== uploader.userHash) throw new TypeError(`files: ${row.file_id} belongs to another uploader`);
+	if (wireBool(row.deleted_flag)) throw new TypeError(`files: ${row.file_id} is deleted already`);
+	const previous = wholeNumber('owner_timestamp', row.owner_timestamp);
+	let ownerTimestamp = opts.ownerTimestamp;
+	if (ownerTimestamp === undefined) {
+		ownerTimestamp = Math.max(Math.floor(Date.now() / 1000), previous + 1);
+	} else if (!Number.isSafeInteger(ownerTimestamp) || ownerTimestamp <= previous) {
+		throw new TypeError(`files: owner_timestamp ${ownerTimestamp} is not newer than the row's ${previous}`);
+	}
+	const file = uploader.signRow('files', {
+		file_id: row.file_id,
+		uploader_hash: uploader.userHash,
+		total_size: wholeNumber('total_size', row.total_size),
+		chunk_size: wholeNumber('chunk_size', row.chunk_size),
+		chunk_count: wholeNumber('chunk_count', row.chunk_count),
+		// As the service's own deletion test does: the chunks go with the file.
+		chunk_sign_hashes: [] as string[],
+		owner_timestamp: ownerTimestamp,
+		deleted_flag: true,
+	}) as SignedRow<FileRow>;
+	return { file, mutation: rowMutation('files', file, 'update') };
 };

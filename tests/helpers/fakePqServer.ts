@@ -28,6 +28,7 @@ const KEYS: Record<string, string[]> = {
 	contact_review_list: ['user_hash', 'review_hash'],
 	dialog_keys: ['dialog_hash', 'sender_hash'],
 	dialog_messages: ['message_id'],
+	files: ['file_id'],
 };
 
 const VERSIONED = new Set(['user_storage', 'dialog_messages']);
@@ -42,6 +43,7 @@ const SHAPE_NAMES: Record<string, string> = {
 	contact_review_list: 'contact_review_list',
 	dialog_keys: 'dialog_keys',
 	dialog_messages: 'dialog_messages',
+	files: 'file',
 };
 
 const UNGATED_SHAPES = new Set(['user_card', 'vouch_token']);
@@ -194,8 +196,11 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 	const proves = (challenge: string, signature: string, pkey: string | null) =>
 		!!pkey && ml_dsa87.verify(fromB64(signature), new TextEncoder().encode(challenge), toBytes(pkey));
 
-	const proverFor = (relation: string, type: string, row: Row, existing: Row | undefined): Array<string | null> => {
+	const proverFor = (relation: string, type: string, row: Row, existing: Row | undefined, original: Row): Array<string | null> => {
 		switch (relation) {
+			// chat File.Validation.file_allowed: an update's prover is original.uploader_hash, as the client claims it;
+			// the signature check against the stored uploader keeps another identity from deleting.
+			case 'files': return type === 'insert' ? [pkeyOf(row.uploader_hash)] : [original.uploader_hash === undefined ? null : pkeyOf(original.uploader_hash)];
 			case 'user_cards': return [String(row.sign_pkey)];
 			case 'user_storage': return [pkeyOf(row.user_hash)];
 			case 'vouch_tokens': return [pkeyOf(row.issuer_hash)];
@@ -261,6 +266,10 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 				if (type === 'update' && existing && row.parent_sign_hash !== existing.sign_hash) return validation({ parent_sign_hash: ['does not match current version'] });
 				return signedBy(relation, row, row.author_hash) ? null : badSignature();
 			}
+			// chat File.Validation.file_validate: the signature over the whole row under the stored uploader's key.
+			// The insert's check that every chunk is stored (file_pre_apply_insert) is not modelled.
+			case 'files':
+				return signedBy(relation, row, type === 'insert' ? row.uploader_hash : existing?.uploader_hash) ? null : badSignature();
 			case 'contact_review_list': {
 				const review = tables.get('contact_review')!.get(String(row.review_hash));
 				if (!review) return validation({ review_hash: ['contact review does not exist'] });
@@ -278,12 +287,21 @@ export function createFakePqServer(options: FakePqServerOptions = {}): FakePqSer
 		const table = tables.get(relation);
 		if (!table) return refuseText(`unknown relation ${relation}`);
 		const type = String(m.type);
-		const incoming = { ...((type === 'insert' ? m.modified : m.changes) as Row) };
-		const key = keyOf(relation, type === 'insert' ? incoming : { ...incoming, ...(m.original as Row) });
+		let incoming = { ...((type === 'insert' ? m.modified : m.changes) as Row) };
+		const original = (type === 'insert' ? {} : m.original ?? {}) as Row;
+		// Phoenix.Sync.Writer finds an update's row by the primary key in `original` alone.
+		if (type === 'update' && KEYS[relation].some((k) => original[k] === undefined)) {
+			return refuseText('Operation data is missing required primary keys');
+		}
+		const key = keyOf(relation, type === 'insert' ? incoming : original);
 		const existing = table.get(key);
 		if (type === 'update' && !existing) return refuseText('Invalid operation');
+		// chat File.delete_changeset casts only these; the rest of the stored row stands.
+		if (relation === 'files' && type === 'update') {
+			incoming = Object.fromEntries(['deleted_flag', 'chunk_sign_hashes', 'owner_timestamp', 'sign_b64'].filter((f) => f in incoming).map((f) => [f, incoming[f]]));
+		}
 		const row = type === 'insert' ? incoming : { ...existing, ...incoming };
-		const prover = proverFor(relation, type, row, existing).find((pkey) => proves(challenge, signature, pkey));
+		const prover = proverFor(relation, type, row, existing, original).find((pkey) => proves(challenge, signature, pkey));
 		if (!prover) return refuseText('Invalid operation');
 		if (denied.has(userHashOf(toBytes(prover)))) return refuse(403, { error: 'not_in_trust_chain', max_depth: 7 });
 		if (relation === 'contact_review' && type === 'insert') {

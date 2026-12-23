@@ -1,7 +1,9 @@
 # File upload
 
 `@buckitup/pq-client/fileUpload` uploads a file's encrypted chunks to a device
-and returns the signed `files` manifest that commits them. The wire protocol is
+and returns the signed `files` manifest that commits them;
+`buildFileDeletion` marks a committed file deleted
+(§ [Deleting a file](#deleting-a-file)). The upload's wire protocol is
 the service's file storage specification,
 [`pq_files.done.md` §2 and §4](https://github.com/Buckitup-chat/chat/blob/b1a11dd01c06d07ac7ed0132b02509fe36efd43d/docs/pq/reqs/files/pq_files.done.md),
 answered by
@@ -125,3 +127,66 @@ await commitDurably(manifest);
 
 `keepDurably` and `commitDurably` are the application's. On access mode
 `trust`, read the shape with a read session's bearer token.
+
+## Deleting a file
+
+```ts
+buildFileDeletion(uploader, current, { ownerTimestamp? }): { file, mutation }
+```
+
+`buildFileDeletion` marks the uploader's file deleted. It re-signs the `files`
+row with `deleted_flag = true`, an empty `chunk_sign_hashes` and a strictly
+newer `owner_timestamp`, and returns the signed row and the `files` update.
+The update's `original` carries `file_id` and `uploader_hash`: the service
+finds the row by `file_id` and takes the uploader whose key proof it checks
+from `original.uploader_hash`
+([`File.Validation.file_allowed`](https://github.com/Buckitup-chat/chat/blob/a2727f38a591560cda740b56758219a1767ed703/lib/chat/data/file/validation.ex)).
+Without `uploader_hash` the update is refused with 400 `Invalid operation`;
+pq-client up to 1.8.0 built `files` updates that way.
+
+| Argument | Meaning |
+| --- | --- |
+| `uploader` | The uploading identity (`userHash`, `signRow`); another identity's file throws `TypeError` |
+| `current` | The stored `files` row as the shape serves it (integers may be strings, booleans `t`/`f`), or the `manifest` `uploadFileChunks` returned |
+| `ownerTimestamp` | Optional. Must be newer than the row's, or it throws `TypeError`. By default the current Unix second, or the row's `owner_timestamp` + 1 when that is not newer |
+
+A row that is deleted already throws `TypeError`. The SDK does not send the
+mutation; send it with the uploader's key proof:
+
+```ts
+const { mutation } = buildFileDeletion(identity, manifest);
+const outcome = await transport.ingest([mutation], identity.sign);
+```
+
+There is no `deleteFile(ctx, fileId)`: this module reads no `files` rows. Keep
+the manifest `uploadFileChunks` returned, or read the row from the `files`
+shape (`file_id='…'`; on access mode `trust` with a read session for `file`).
+
+The service applies only `deleted_flag`, `chunk_sign_hashes` and
+`owner_timestamp` and verifies the signature over the whole row under the
+stored uploader's key, so only the uploader can delete.
+
+| Service answer | Meaning |
+| --- | --- |
+| 200 `{txid}` | The file is marked deleted |
+| 400 `Invalid operation` | The key proof is not by the uploader `original` names, or the server has no card for it |
+| 422 `validation_failed` | The signature is not the stored uploader's, or `owner_timestamp` is not newer than the stored row's |
+| 403 `not_in_trust_chain` | On a gated server: the owner's chain does not reach the uploader for `device.<id>.storage.write.file` |
+
+### After deletion
+
+- The `files` row stays as a tombstone: uploader, sizes and timestamps, with
+  `chunk_sign_hashes` empty.
+- The server's garbage collection removes the chunks within about an hour: it
+  runs hourly and drops the chunks of every deleted file
+  ([`File.GC`](https://github.com/Buckitup-chat/chat/blob/a2727f38a591560cda740b56758219a1767ed703/lib/chat/data/file/gc.ex)).
+- Until then `GET /file_chunk/{file_id}/{index}` still answers 200 with the
+  chunk; afterwards 404. A GET never answers 410: 410 `file deleted` is the
+  answer to a chunk PUT for a deleted file.
+- Each server removes only its own copy; a peer does so after the deleted row
+  has synced to it and its own collection has run. Copies in clients' caches
+  are out of the server's reach.
+
+The SDK's tests run the deletion against a fake server that models this
+contract (primary key and uploader in `original`, the uploader's proof and
+signature, a newer timestamp). They are not a check against a running service.

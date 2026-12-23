@@ -4,6 +4,26 @@ Semver. A change of the wire protocol or of a derivation is a major version
 and is announced to partners. Prereleases carry `-rc.N` and the `next`
 dist-tag.
 
+## [Unreleased]
+
+### Added
+
+- `fileUpload`: `buildFileDeletion(uploader, current, { ownerTimestamp? })`
+  marks the uploader's file deleted: the `files` row re-signed with
+  `deleted_flag = true`, empty `chunk_sign_hashes` and a strictly newer
+  `owner_timestamp`, returned as `{ file, mutation }`. `current` is the
+  stored row as the shape serves it or the manifest `uploadFileChunks`
+  returned. The server removes the chunks within about an hour; a chunk GET
+  answers 200 until then, then 404, never 410. See
+  [Deleting a file](docs/file-upload.md#deleting-a-file).
+- `types` and `rows`: `FileRow`.
+
+### Fixed
+
+- `rows`: a `files` update's `original` carries `uploader_hash` next to
+  `file_id`. The service reads the uploader from `original`, so every `files`
+  update `rowMutation` built was refused with 400 `Invalid operation`.
+
 ## [1.8.0] - 2026-12-20
 
 ### Added
