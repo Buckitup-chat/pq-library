@@ -162,21 +162,22 @@ export const withDeviceAccountsLock = async <T>(run: () => Promise<T>, { timeout
  * A change of the list: `change` says, from the list as read, what the list
  * becomes, or null for no change. Nothing is locked or written when the list
  * needs no change. Otherwise the change is made again on the list read under
- * DEVICE_ACCOUNTS_LOCK (unless `held`; where the browser has Web Locks), so
- * tabs and workers of the origin that take it do not lose each other's
- * changes.
+ * DEVICE_ACCOUNTS_LOCK (where the browser has Web Locks), so tabs and workers
+ * of the origin that take it do not lose each other's changes. `held`: the
+ * caller holds the lock, so the list is read and changed once.
  */
 const updateList = async (
 	storage: DeviceAccountsStorage,
 	change: (list: unknown[]) => unknown[] | null,
 	locking: DeviceAccountsLocking = 'wait',
 ): Promise<void> => {
-	if (!change(await rawList(storage))) return;
 	const write = async () => {
 		const next = change(await rawList(storage));
 		if (next) await storage.set(DEVICE_ACCOUNTS_KEY, next);
 	};
-	const locks = locking === 'held' ? undefined : webLocks();
+	if (locking === 'held') return write();
+	if (!change(await rawList(storage))) return;
+	const locks = webLocks();
 	await (locks ? locks.request(DEVICE_ACCOUNTS_LOCK, {}, write) : write());
 };
 
@@ -222,7 +223,7 @@ export const rememberDeviceAccount = async (
 	const { vaultId, vaultLock, name = '', rename = true, replaces } = account;
 	const keys = account.keys as CardKeySource;
 	const userHash = account.card?.user_hash ?? userHashOf(keys.signPkey);
-	// Derived (two signatures) on the first read, outside the lock, and only for a new entry.
+	// Derived (two signatures) on the first read (outside the lock unless `held`), and only for a new entry.
 	let card = account.card;
 	let result: RememberDeviceAccount | undefined;
 	await updateList(store, (list) => {

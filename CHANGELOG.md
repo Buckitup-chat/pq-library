@@ -30,32 +30,29 @@ dist-tag.
 - `messaging`: `prfVaultSource` lists the account it makes on the device's
   list, so BuckitUp's app on the same site signs in to it, and opens only
   accounts it made itself (a source with nothing under `storageKey` has
-  nothing, whatever the list holds). `create()` lists the account it makes
-  (waiting at most 10 s for the list's lock; when it cannot,
-  `onDeviceListError`, the vault is kept by id and a later `load()` lists
-  it); `save(keys)` (keys only) never lists. A listed account is kept under
-  `storageKey` as JSON `{"user_hash":…,"vault_id":…}` and opened in the
-  vault the list shows for it now (after a passkey change in the app, the
-  new one, which the pointer then remembers). When the list does not show
-  it, `load()` opens the remembered vault if it is still there, without
-  listing it again; otherwise, or when the listed vault cannot be opened
-  here, `load()` fails with `DeviceAccountUnavailableError` (with a
-  `reason`, described by `describeIdentityError`), `has()` stays true and
-  nothing is opened, made, listed or dropped in its place. A plain vault id
-  (1.7.0) is read as before: when the list has its account the source
-  follows that entry from then on; otherwise a whole account in it is
-  listed on `load()` unless the vault has an owner record (one this library
-  listed and the list no longer has). Only `save()`'s keys-only vault (JSON
-  `{"vault_id":…,"keys_only":true}`) is ever dropped by default, and only
-  while the list has no entry for it; `clear()` forgets the pointer and
-  `save()` / `create()` make their vault beside a kept one.
-  `clear({ deleteAccount: true })`, under the list's lock (bounded wait),
-  drops a listed account's vault and entry only when the vault's owner
-  record names the account, and fails unless the entry is gone; an account
-  the list does not have loses the source's own vault of it. For the
-  user's explicit decision only. `IdentitySource.create` takes an optional
-  `{ name }`, which `startIdentity` passes, and `IdentitySource.clear` an
-  optional `{ deleteAccount }`.
+  nothing, whatever the list holds). It keeps JSON
+  `{"vault_id":…,"user_hash":…}` (`"keys_only":true` for `save()`'s keys)
+  under `storageKey`; a bare vault id (1.7.0) is read as before. `create()`
+  lists the account it makes (waiting at most 10 s for the list's lock;
+  when it cannot, `onDeviceListError`, and a later `load()` lists it);
+  `save(keys)` (keys only) never lists. `load()` opens the vault the list
+  shows for the account now (after a passkey change in the app, the new
+  one, which `vault_id` then remembers), else the remembered vault if it
+  is still there; it lists a whole account the list does not have unless
+  its vault has an owner record (one this library listed and the list no
+  longer has). When the account cannot be opened here, `load()` fails with
+  `DeviceAccountUnavailableError` (with a `reason`, described by
+  `describeIdentityError`), `has()` stays true and nothing is opened, made,
+  listed or dropped in its place. Only `save()`'s keys-only vault is ever
+  dropped by default, and only while the list has no entry for it;
+  `clear()` forgets the pointer and `save()` / `create()` make their vault
+  beside a kept one. `clear({ deleteAccount: true })`, under the list's
+  lock (bounded wait), drops a listed account's vault and entry only when
+  the vault's owner record names the account, and fails unless the entry
+  is gone; an account the list does not have loses the source's own vault
+  of it. For the user's explicit decision only. `IdentitySource.create`
+  takes an optional `{ name }`, which `startIdentity` passes, and
+  `IdentitySource.clear` an optional `{ deleteAccount }`.
 - BuckitUp's app (chat-frontend) still writes the list from its own copy;
   to change there: read the list again under `withRestoreLock` before
   writing it, and keep it through `@buckitup/pq-client/deviceAccounts`.
