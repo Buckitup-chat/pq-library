@@ -131,13 +131,8 @@ export const buildReviewContent = (input: ReviewContentInput): string => {
  * Throws ReviewContentError for anything that is not a review.
  */
 export const parseReviewContent = (json: string): ReviewContent => {
-	let value: unknown;
-	try {
-		value = JSON.parse(json);
-	} catch {
-		throw new ReviewContentError('review content is not JSON');
-	}
-	if (!Array.isArray(value) || value.length < 3) throw new ReviewContentError('review content is not a [rating, padding, text] array');
+	const value = contentArray(json);
+	if (!value || value.length < 3) throw new ReviewContentError('review content is not a [rating, padding, text] array');
 	const [rating, , text, extension] = value;
 	if (!isRating(rating)) throw new ReviewContentError(`review rating must be an integer in ${RATING_MIN}..${RATING_MAX}`);
 	if (typeof text !== 'string') throw new ReviewContentError('review text must be a string');
@@ -149,19 +144,15 @@ export const parseReviewContent = (json: string): ReviewContent => {
 /** The photos of a content array: the image elements from the fourth on that imagePartFromWire admits. */
 const photosOf = (value: unknown[]): ReviewPhoto[] => value.slice(3).map(imagePartFromWire).filter((photo) => photo !== null);
 
-/**
- * The photos an edit keeps of content that opened: those this build reads,
- * from a review it cannot read too (a rating or text of a newer build); none
- * when the content is not a JSON array.
- */
-const keptPhotos = (json: string): ReviewPhoto[] => {
+/** The content JSON as an array; null when it is not JSON or not an array. */
+const contentArray = (json: string): unknown[] | null => {
 	let value: unknown;
 	try {
 		value = JSON.parse(json);
 	} catch {
-		return [];
+		return null;
 	}
-	return Array.isArray(value) ? photosOf(value) : [];
+	return Array.isArray(value) ? value : null;
 };
 
 // --- Keys and sealing ---
@@ -203,8 +194,12 @@ export const sealReviewContent = async (reviewKey: Uint8Array, json: string): Pr
 };
 
 /** The content of a review; throws when the key does not open it or it is not a review. */
+/** The content JSON sealed under a review key. Throws when it does not open. */
+const openReviewJson = async (reviewKey: Uint8Array, contentB64: string | Uint8Array): Promise<string> =>
+	new TextDecoder().decode(await openAesGcm(reviewKey, toBytes(contentB64)));
+
 export const openReviewContent = async (reviewKey: Uint8Array, contentB64: string | Uint8Array): Promise<ReviewContent> =>
-	parseReviewContent(new TextDecoder().decode(await openAesGcm(reviewKey, toBytes(contentB64))));
+	parseReviewContent(await openReviewJson(reviewKey, contentB64));
 
 /** password_b64: the review's key sealed under the review list key. */
 export const sealReviewKey = async (listKey: Uint8Array, reviewKey: Uint8Array): Promise<string> => {
@@ -296,18 +291,17 @@ export interface BuiltReview {
 	reviewKey: Uint8Array;
 }
 
+/** The origin and timestamp of a new review; the content is assertReviewContentInput's. Throws TypeError. */
+const assertContactsReviewInput = ({ originHash, ownerTimestamp }: Pick<ContactsReviewInput, 'originHash' | 'ownerTimestamp'>): void => {
+	assertTimestamp(ownerTimestamp);
+	if (!isUserHash(originHash)) throw new TypeError('review: origin_hash must be u_ + 128 hex');
+};
+
 /**
  * A new contacts-only review and the author's list row for it, both signed by
  * the author: a fresh review key and review_hash, the content sealed under
  * the key, the key sealed under the review list key, no moderation proofs.
  */
-/** What buildContactsReview refuses of its input, without building anything. Throws TypeError. */
-const assertContactsReviewInput = (input: ContactsReviewInput): void => {
-	assertTimestamp(input.ownerTimestamp);
-	if (!isUserHash(input.originHash)) throw new TypeError('review: origin_hash must be u_ + 128 hex');
-	assertReviewContentInput(input);
-};
-
 export const buildContactsReview = async (author: IdentityHandle, listKey: Uint8Array, input: ContactsReviewInput): Promise<BuiltReview> => {
 	assertKey(listKey, 'the review list key');
 	assertContactsReviewInput(input);
@@ -924,6 +918,7 @@ export const writeContactsReview = async (
 	// Before the key: a first review refused here must not leave a stored key nobody is told to send.
 	const review = { ...input, ownerTimestamp: nowOf(ctx) };
 	assertContactsReviewInput(review);
+	assertReviewContentInput(review);
 	const key = await ensureReviewListKey(ctx.storage, () => nowOf(ctx));
 	if (key.kind !== 'found' && key.kind !== 'created') return { kind: 'incomplete', completed: [], failed: 'key', reason: key, listKeyCreated: false };
 	const listKeyCreated = key.kind === 'created';
@@ -1013,15 +1008,18 @@ export const editReview = async (ctx: ReviewContext, reviewHash: string, change:
 	for (let attempt = 1; ; attempt++) {
 		if (current.kind !== 'found') return { kind: current.kind, detail: current };
 		if (current.row.deleted_flag) return { kind: 'deleted' };
-		// Photos left out are the tip's, read again with each tip; a tip that
-		// opens but is not a review keeps the ones it has that this build reads.
+		// Photos left out are the tip's, read again with each tip: those this
+		// build reads, of a tip that is not a review it reads too (a rating or
+		// text of a newer build); none when the content is not a JSON array.
 		let photos = change.photos;
 		if (photos === undefined) {
+			let json: string;
 			try {
-				photos = keptPhotos(new TextDecoder().decode(await openAesGcm(opened.reviewKey, toBytes(current.row.content_b64 ?? ''))));
+				json = await openReviewJson(opened.reviewKey, current.row.content_b64 ?? '');
 			} catch (error) {
 				return { kind: 'undecryptable', detail: error };
 			}
+			photos = photosOf(contentArray(json) ?? []);
 		}
 		const { review } = await buildReviewEdit(ctx.identity, current.row, opened.reviewKey, {
 			...change,

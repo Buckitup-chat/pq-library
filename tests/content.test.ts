@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { encodeContent, decodeContent, contentToText, previewText, ContentDecodeError, fileRefsOf, isFileId } from '@buckitup/pq-client/content';
 import fs from 'node:fs';
+import ts from 'typescript';
 
 // Wire-format contract with every other client (07_content_polymorphism.md).
 // The acceptance names follow the review's T-CONTENT set.
@@ -480,8 +481,8 @@ describe('fileRefsOf: the files a part references', () => {
 describe('content as a leaf module', () => {
 	it('imports and re-exports nothing, so a codec user does not load the file crypto', () => {
 		const source = fs.readFileSync(new URL('../src/content.ts', import.meta.url), 'utf8');
-		// No static import, no re-export from another module, no dynamic import.
-		expect(source).not.toMatch(/^\s*(import|export)\b[^;]*\bfrom\s*['"]|\bimport\s*\(/m);
+		// TypeScript's own scan: static imports, re-exports and dynamic imports, comments ignored.
+		expect(ts.preProcessFile(source, true, true).importedFiles).toEqual([]);
 		expect([isFileId('f_' + 'a'.repeat(32)), isFileId('f_' + 'A'.repeat(32)), isFileId('f_ab')]).toEqual([true, false, false]);
 	});
 });
